@@ -39,6 +39,7 @@ function saveActiveSheetId(sheetId: string): void {
 
 const App: React.FC = () => {
   const [sheets, setSheets] = useState<Sheet[]>(INITIAL_SHEETS);
+  const [hasLoadedSheets, setHasLoadedSheets] = useState<boolean>(false);
   const [activeSheetId, setActiveSheetId] = useState<string>(readSavedSheetId);
   const [itemsBySheet, setItemsBySheet] = useState<Record<string, Item[]>>({});
   const [lineUserId, setLineUserId] = useState<string>('');
@@ -46,6 +47,8 @@ const App: React.FC = () => {
   const [swipeOffsetX, setSwipeOffsetX] = useState<number>(0);
 
   const touchStartRef = useRef<{ x: number; y: number } | null>(null);
+  const sheetsRequestSeqRef = useRef<number>(0);
+  const itemsRequestSeqRef = useRef<Record<string, number>>({});
 
   useEffect(() => {
     // LIFF 初期化
@@ -79,15 +82,20 @@ const App: React.FC = () => {
     [lineUserId]
   );
 
-  // シート一覧（__sheets__）を取得して家族全員へ同期
+  // シート一覧（__sheets__）を取得して家族全員へ同期（世代番号で古い応答の上書きを防止）
   const loadSheets = useCallback(async () => {
+    const reqSeq = ++sheetsRequestSeqRef.current;
     try {
       const response = await fetch(`${apiUrl}/lists/${encodeURIComponent(SHEETS_META_LIST_ID)}`, {
         headers: buildHeaders(),
       });
       if (!response.ok) throw new Error('Failed to fetch sheets.');
       const rawItems: Item[] = await response.json();
+      if (reqSeq !== sheetsRequestSeqRef.current) {
+        return;
+      }
       setSheets(normalizeSheets(rawItems));
+      setHasLoadedSheets(true);
     } catch (error) {
       console.error('Error loading sheets:', error);
     }
@@ -96,12 +104,17 @@ const App: React.FC = () => {
   // 指定シートのアイテム一覧を取得し、シート ID ごとのマップへ安全に格納（レースコンディション防止）
   const loadItems = useCallback(
     async (sheetId: string) => {
+      const reqSeq = (itemsRequestSeqRef.current[sheetId] ?? 0) + 1;
+      itemsRequestSeqRef.current[sheetId] = reqSeq;
       try {
         const response = await fetch(`${apiUrl}/lists/${encodeURIComponent(sheetId)}`, {
           headers: buildHeaders(),
         });
         if (!response.ok) throw new Error('Failed to fetch items.');
         const loadedItems: Item[] = await response.json();
+        if (itemsRequestSeqRef.current[sheetId] !== reqSeq) {
+          return;
+        }
         setItemsBySheet((prev) => ({
           ...prev,
           [sheetId]: loadedItems,
@@ -113,16 +126,18 @@ const App: React.FC = () => {
     [buildHeaders]
   );
 
-  // アクティブシートが他端末で削除されていた場合はデフォルトシートへフォールバック
+  // 初回のシート一覧取得後、アクティブシートが他端末で削除されていた場合のみデフォルトシートへフォールバック
   useEffect(() => {
+    if (!hasLoadedSheets) return;
     if (!sheets.some((s) => s.id === activeSheetId)) {
       setActiveSheetId(DEFAULT_SHEET_ID);
     }
-  }, [sheets, activeSheetId]);
+  }, [hasLoadedSheets, sheets, activeSheetId]);
 
   useEffect(() => {
+    if (!hasLoadedSheets) return;
     saveActiveSheetId(activeSheetId);
-  }, [activeSheetId]);
+  }, [hasLoadedSheets, activeSheetId]);
 
   // 初回ロードおよび 5 秒間隔のリアルタイム同期
   useEffect(() => {
@@ -220,7 +235,7 @@ const App: React.FC = () => {
     }
   };
 
-  // シート名を変更（デフォルトシート含む）
+  // シート名を変更（デフォルトシート含む。削除済み追加シートの場合は 404 を受けて一覧を再同期）
   const renameSheet = async (sheetId: string, name: string) => {
     try {
       const response = await fetch(
@@ -231,6 +246,10 @@ const App: React.FC = () => {
           body: JSON.stringify({ text: name }),
         }
       );
+      if (response.status === 404) {
+        await loadSheets();
+        return;
+      }
       if (!response.ok) throw new Error('Failed to rename sheet.');
       await loadSheets();
     } catch (error) {
@@ -238,27 +257,37 @@ const App: React.FC = () => {
     }
   };
 
-  // 追加シートとシート内アイテムを削除（デフォルトシートは保護）
+  // 追加シートとシート内アイテムを削除（デフォルトシートは保護。アイテム削除に失敗した場合はメタデータを残す）
   const deleteSheet = async (sheetId: string) => {
     if (sheetId === DEFAULT_SHEET_ID) return;
     try {
-      // 対象シートの残存アイテムもクリーンアップ
+      // 対象シートの残存アイテムを取得して全件削除を確認してからメタデータを削除する
       const sheetItemsResponse = await fetch(`${apiUrl}/lists/${encodeURIComponent(sheetId)}`, {
         headers: buildHeaders(),
       });
-      if (sheetItemsResponse.ok) {
-        const sheetItems: Item[] = await sheetItemsResponse.json();
-        await Promise.allSettled(
-          sheetItems.map((item) =>
-            fetch(
-              `${apiUrl}/lists/${encodeURIComponent(sheetId)}/items/${encodeURIComponent(item.itemId)}`,
-              {
-                method: 'DELETE',
-                headers: buildHeaders(),
-              }
-            )
+      if (!sheetItemsResponse.ok) {
+        throw new Error('Failed to fetch items before deleting sheet.');
+      }
+
+      const sheetItems: Item[] = await sheetItemsResponse.json();
+      const deleteResults = await Promise.allSettled(
+        sheetItems.map((item) =>
+          fetch(
+            `${apiUrl}/lists/${encodeURIComponent(sheetId)}/items/${encodeURIComponent(item.itemId)}`,
+            {
+              method: 'DELETE',
+              headers: buildHeaders(),
+            }
           )
-        );
+        )
+      );
+
+      const hasFailedDelete = deleteResults.some(
+        (result) => result.status === 'rejected' || !result.value.ok
+      );
+      if (hasFailedDelete) {
+        await loadItems(sheetId);
+        throw new Error('Failed to delete all items in the sheet.');
       }
 
       const response = await fetch(
