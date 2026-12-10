@@ -40,7 +40,7 @@ npx cdk diff
 
 ## 2. 現状の注意点（未整備領域）
 
-- `test/kaimono-list-cdk.test.ts` は現在ひな形の空テスト状態。CDK スタックや Lambda ロジックに重要変更を加える場合は、可能な限りアサーションを追加する。
+- `test/kaimono-list-cdk.test.ts` では `KaimonoListCdkStack` の主要リソース（DynamoDB / Lambda / S3 / API Gateway / GitHub OIDC ロール）を CDK Assertions で検証している。新機能追加時は対応するテストを追加する。
 - `frontend/` には ESLint 設定ファイル（`.eslintrc*` / `eslint.config.*`）が未配置のため、`npm run lint` はそのままでは動作しない。型安全性は `npm run build`（`tsc`）で担保する。
 - ルート `package.json` は `@types/node@22.7.9` と `vite@7.2.2` の peerDependency 競合があるため、CI 等でクリーンインストールする際は `npm ci --legacy-peer-deps` を使用する。
 

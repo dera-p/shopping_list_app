@@ -7,7 +7,7 @@
         "hooks": [
           {
             "type": "command",
-            "command": "python3 ./hooks/safety_gate.py",
+            "command": "node ./hooks/safety_gate.mjs",
             "timeout": 10
           }
         ]

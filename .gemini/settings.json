@@ -42,7 +42,7 @@
         "hooks": [
           {
             "type": "command",
-            "command": "python3 .agents/hooks/safety_gate.py",
+            "command": "node .agents/hooks/safety_gate.mjs",
             "timeout": 10
           }
         ]
