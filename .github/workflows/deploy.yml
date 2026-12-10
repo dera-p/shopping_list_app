@@ -33,7 +33,7 @@ jobs:
             frontend/package-lock.json
 
       - name: CDK 依存関係のインストール
-        run: npm ci
+        run: npm ci --legacy-peer-deps
 
       - name: フロントエンド依存関係のインストール
         working-directory: frontend
