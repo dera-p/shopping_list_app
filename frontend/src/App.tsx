@@ -11,6 +11,11 @@ import {
   normalizeSheets,
   resolveNextSheetIndex,
 } from './utils/sheets';
+import {
+  applyOptimisticDelete,
+  applyOptimisticToggle,
+  upsertItem,
+} from './utils/optimisticItems';
 
 import liff from '@line/liff';
 
@@ -49,6 +54,11 @@ const App: React.FC = () => {
   const touchStartRef = useRef<{ x: number; y: number } | null>(null);
   const sheetsRequestSeqRef = useRef<number>(0);
   const itemsRequestSeqRef = useRef<Record<string, number>>({});
+  const itemMutationSeqRef = useRef<Record<string, number>>({});
+  const itemMutationQueueRef = useRef<Record<string, Promise<void>>>({});
+  const pendingMutationsBySheetRef = useRef<Record<string, number>>({});
+  const resyncNeededBySheetRef = useRef<Record<string, boolean>>({});
+  const loadedSheetsRef = useRef<Record<string, boolean>>({});
 
   useEffect(() => {
     // LIFF 初期化
@@ -115,6 +125,7 @@ const App: React.FC = () => {
         if (itemsRequestSeqRef.current[sheetId] !== reqSeq) {
           return;
         }
+        loadedSheetsRef.current[sheetId] = true;
         setItemsBySheet((prev) => ({
           ...prev,
           [sheetId]: loadedItems,
@@ -139,15 +150,48 @@ const App: React.FC = () => {
     saveActiveSheetId(activeSheetId);
   }, [hasLoadedSheets, activeSheetId]);
 
-  // 初回ロードおよび 5 秒間隔のリアルタイム同期
+  // 初回ロードおよび 5 秒間隔のリアルタイム同期（バックグラウンド時はポーリング停止・復帰時に即再同期）
   useEffect(() => {
-    loadSheets();
-    loadItems(activeSheetId);
-    const intervalId = setInterval(() => {
+    let intervalId: ReturnType<typeof setInterval> | null = null;
+
+    const syncNow = () => {
       loadSheets();
-      loadItems(activeSheetId);
-    }, 5000);
-    return () => clearInterval(intervalId);
+      if ((pendingMutationsBySheetRef.current[activeSheetId] ?? 0) === 0) {
+        loadItems(activeSheetId);
+      }
+    };
+
+    const stopPolling = () => {
+      if (intervalId !== null) {
+        clearInterval(intervalId);
+        intervalId = null;
+      }
+    };
+
+    const startPolling = () => {
+      stopPolling();
+      intervalId = setInterval(syncNow, 5000);
+    };
+
+    const handleVisibilityChange = () => {
+      if (document.visibilityState === 'hidden') {
+        stopPolling();
+      } else {
+        syncNow();
+        startPolling();
+      }
+    };
+
+    if (document.visibilityState !== 'hidden') {
+      syncNow();
+      startPolling();
+    }
+
+    document.addEventListener('visibilitychange', handleVisibilityChange);
+    return () => {
+      stopPolling();
+      document.removeEventListener('visibilitychange', handleVisibilityChange);
+    };
   }, [activeSheetId, loadSheets, loadItems]);
 
   const activeItems = itemsBySheet[activeSheetId] ?? [];
@@ -165,8 +209,40 @@ const App: React.FC = () => {
     return counts;
   }, [itemsBySheet]);
 
+  const beginSheetMutation = (sheetId: string) => {
+    pendingMutationsBySheetRef.current[sheetId] =
+      (pendingMutationsBySheetRef.current[sheetId] ?? 0) + 1;
+    // 進行中の古い GET レスポンスが楽観的更新を上書きしないよう世代番号を進める
+    itemsRequestSeqRef.current[sheetId] = (itemsRequestSeqRef.current[sheetId] ?? 0) + 1;
+  };
+
+  const endSheetMutation = async (sheetId: string) => {
+    const next = Math.max(0, (pendingMutationsBySheetRef.current[sheetId] ?? 1) - 1);
+    pendingMutationsBySheetRef.current[sheetId] = next;
+    // 当該シートの全進行中操作が完了したタイミングで、予約済みの再同期を確実に実行する
+    if (next === 0 && resyncNeededBySheetRef.current[sheetId]) {
+      resyncNeededBySheetRef.current[sheetId] = false;
+      await loadItems(sheetId);
+    }
+  };
+
+  // 同一アイテムへの PUT / DELETE を発行順に直列化し、順序逆転や削除済み復活を防ぐ
+  const enqueueItemMutation = (mutationKey: string, task: () => Promise<void>): Promise<void> => {
+    const prev = itemMutationQueueRef.current[mutationKey] ?? Promise.resolve();
+    const next = prev.catch(() => undefined).then(task);
+    const tracked = next.finally(() => {
+      if (itemMutationQueueRef.current[mutationKey] === tracked) {
+        delete itemMutationQueueRef.current[mutationKey];
+      }
+    });
+    itemMutationQueueRef.current[mutationKey] = tracked;
+    return tracked;
+  };
+
   const addItem = async (text: string) => {
     const targetSheetId = activeSheetId;
+    const needsInitialSnapshot = !loadedSheetsRef.current[targetSheetId];
+    beginSheetMutation(targetSheetId);
     try {
       const response = await fetch(`${apiUrl}/lists/${encodeURIComponent(targetSheetId)}/items`, {
         method: 'POST',
@@ -174,45 +250,97 @@ const App: React.FC = () => {
         body: JSON.stringify({ text }),
       });
       if (!response.ok) throw new Error('Failed to add item.');
-      await loadItems(targetSheetId);
+      const created: Item = await response.json();
+      setItemsBySheet((prev) => ({
+        ...prev,
+        [targetSheetId]: upsertItem(prev[targetSheetId], created),
+      }));
+      // 未読込シートへ追加した場合は不完全なキャッシュを残さないよう全件再同期を予約
+      if (needsInitialSnapshot) {
+        resyncNeededBySheetRef.current[targetSheetId] = true;
+      }
     } catch (error) {
       console.error('Error adding item:', error);
+      resyncNeededBySheetRef.current[targetSheetId] = true;
+    } finally {
+      await endSheetMutation(targetSheetId);
     }
   };
 
   const deleteItem = async (itemId: string) => {
     const targetSheetId = activeSheetId;
-    try {
-      const response = await fetch(
-        `${apiUrl}/lists/${encodeURIComponent(targetSheetId)}/items/${encodeURIComponent(itemId)}`,
-        {
-          method: 'DELETE',
-          headers: buildHeaders(),
-        }
-      );
-      if (!response.ok) throw new Error('Failed to delete item.');
-      await loadItems(targetSheetId);
-    } catch (error) {
-      console.error('Error deleting item:', error);
-    }
+    const mutationKey = `${targetSheetId}:${itemId}`;
+    itemMutationSeqRef.current[mutationKey] = (itemMutationSeqRef.current[mutationKey] ?? 0) + 1;
+
+    // UI は即時更新し、ネットワーク削除のみ同一アイテム単位で直列実行する
+    beginSheetMutation(targetSheetId);
+    setItemsBySheet((prev) => ({
+      ...prev,
+      [targetSheetId]: applyOptimisticDelete(prev[targetSheetId], itemId),
+    }));
+
+    await enqueueItemMutation(mutationKey, async () => {
+      try {
+        const response = await fetch(
+          `${apiUrl}/lists/${encodeURIComponent(targetSheetId)}/items/${encodeURIComponent(itemId)}`,
+          {
+            method: 'DELETE',
+            headers: buildHeaders(),
+          }
+        );
+        if (!response.ok) throw new Error('Failed to delete item.');
+      } catch (error) {
+        console.error('Error deleting item:', error);
+        resyncNeededBySheetRef.current[targetSheetId] = true;
+      } finally {
+        await endSheetMutation(targetSheetId);
+      }
+    });
   };
 
   const toggleDone = async (itemId: string, done: boolean) => {
     const targetSheetId = activeSheetId;
-    try {
-      const response = await fetch(
-        `${apiUrl}/lists/${encodeURIComponent(targetSheetId)}/items/${encodeURIComponent(itemId)}`,
-        {
-          method: 'PUT',
-          headers: buildHeaders(true),
-          body: JSON.stringify({ done }),
+    const mutationKey = `${targetSheetId}:${itemId}`;
+    const reqSeq = (itemMutationSeqRef.current[mutationKey] ?? 0) + 1;
+    itemMutationSeqRef.current[mutationKey] = reqSeq;
+
+    // UI は即時更新し、ネットワーク更新のみ同一アイテム単位で直列実行する
+    beginSheetMutation(targetSheetId);
+    setItemsBySheet((prev) => ({
+      ...prev,
+      [targetSheetId]: applyOptimisticToggle(prev[targetSheetId], itemId, done),
+    }));
+
+    await enqueueItemMutation(mutationKey, async () => {
+      try {
+        const response = await fetch(
+          `${apiUrl}/lists/${encodeURIComponent(targetSheetId)}/items/${encodeURIComponent(itemId)}`,
+          {
+            method: 'PUT',
+            headers: buildHeaders(true),
+            body: JSON.stringify({ done }),
+          }
+        );
+        if (response.status === 404) {
+          resyncNeededBySheetRef.current[targetSheetId] = true;
+          return;
         }
-      );
-      if (!response.ok) throw new Error('Failed to update item.');
-      await loadItems(targetSheetId);
-    } catch (error) {
-      console.error('Error updating item:', error);
-    }
+        if (!response.ok) throw new Error('Failed to update item.');
+        const updated: Item = await response.json();
+        // 同一アイテムへさらに新しい操作（再トグル・削除）が入っていない場合のみサーバー確定値で同期
+        if (itemMutationSeqRef.current[mutationKey] === reqSeq && updated?.itemId) {
+          setItemsBySheet((prev) => ({
+            ...prev,
+            [targetSheetId]: upsertItem(prev[targetSheetId], updated),
+          }));
+        }
+      } catch (error) {
+        console.error('Error updating item:', error);
+        resyncNeededBySheetRef.current[targetSheetId] = true;
+      } finally {
+        await endSheetMutation(targetSheetId);
+      }
+    });
   };
 
   // 新しい店舗シートを作成して即座に切り替え
@@ -227,6 +355,7 @@ const App: React.FC = () => {
       const created: Item = await response.json();
       await loadSheets();
       if (created.itemId) {
+        loadedSheetsRef.current[created.itemId] = true;
         setItemsBySheet((prev) => ({ ...prev, [created.itemId]: [] }));
         setActiveSheetId(created.itemId);
       }
@@ -299,6 +428,8 @@ const App: React.FC = () => {
       );
       if (!response.ok) throw new Error('Failed to delete sheet.');
 
+      delete loadedSheetsRef.current[sheetId];
+      delete resyncNeededBySheetRef.current[sheetId];
       setItemsBySheet((prev) => {
         const next = { ...prev };
         delete next[sheetId];
