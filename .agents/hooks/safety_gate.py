@@ -12,8 +12,16 @@ from __future__ import annotations
 import json
 import os
 import re
+import shlex
+import subprocess
 import sys
 from typing import Any
+
+# 保護ブランチ（直接プッシュ時に確認を要求する対象）
+PROTECTED_BRANCHES = {"main", "master"}
+
+# git push で後続の1引数を値として消費するオプション
+GIT_PUSH_VALUE_OPTS = {"-o", "--push-option", "--repo", "--receive-pack", "--exec"}
 
 # 判定の優先順位（数値が大きいほど厳格）
 SEVERITY: dict[str, int] = {
@@ -127,10 +135,6 @@ SHELL_WRITE_RE = re.compile(
 # --- FORCE_ASK（確認必須・キャッシュ無視）パターン ---
 FORCE_ASK_COMMAND_PATTERNS: list[tuple[re.Pattern[str], str]] = [
     (
-        re.compile(r"\bgit\s+push\b", re.IGNORECASE),
-        "リモートリポジトリへの git push は実行前に確認が必要です。",
-    ),
-    (
         re.compile(r"(?:^|\s)(?:sudo|su|runas)\b|Start-Process\b.*-Verb\s+RunAs\b", re.IGNORECASE),
         "管理者権限への昇格を伴うコマンドは確認が必要です。",
     ),
@@ -243,7 +247,121 @@ def split_command_segments(command: str) -> list[str]:
     return [p.strip() for p in parts if p.strip()]
 
 
-def evaluate_command(command: str) -> tuple[str, str]:
+def resolve_current_branch(cwd: str | None) -> str | None:
+    """指定ディレクトリで現在チェックアウト中の Git ブランチ名を取得する。"""
+    target_cwd = cwd if (cwd and os.path.isdir(cwd)) else None
+    try:
+        proc = subprocess.run(
+            ["git", "rev-parse", "--abbrev-ref", "HEAD"],
+            cwd=target_cwd,
+            capture_output=True,
+            text=True,
+            timeout=2,
+            check=False,
+        )
+        if proc.returncode == 0:
+            branch = proc.stdout.strip()
+            if branch and branch != "HEAD":
+                return branch
+    except Exception:  # noqa: BLE001 - フェイルセーフとして例外時は None を返す
+        return None
+    return None
+
+
+def normalize_branch_name(ref: str) -> str:
+    """refs/heads/ プレフィックスを除いたブランチ名を返す。"""
+    cleaned = ref.strip().strip("'\"")
+    if cleaned.startswith("refs/heads/"):
+        return cleaned[len("refs/heads/"):]
+    return cleaned
+
+
+def extract_cd_target(seg: str, current_cwd: str | None) -> str | None:
+    """cd / Set-Location セグメントから移動先ディレクトリを解決する。"""
+    match = re.match(r"^(?:cd|Set-Location)\s+(?:-Path\s+)?(.+)$", seg, re.IGNORECASE)
+    if not match:
+        return current_cwd
+    raw = match.group(1).strip().strip("'\"")
+    if not raw:
+        return current_cwd
+    if os.path.isabs(raw):
+        return raw
+    base = current_cwd or os.getcwd()
+    return os.path.normpath(os.path.join(base, raw))
+
+
+def evaluate_git_push(seg: str, cwd: str | None) -> tuple[str, str]:
+    """
+    git push セグメントを評価する。
+    - 保護ブランチ（main / master）への直接プッシュ・削除・全プッシュ: force_ask
+    - 宛先省略時に現在ブランチが main / master または特定不能: force_ask
+    - それ以外の作業ブランチへの通常プッシュ: allow
+    """
+    try:
+        tokens = shlex.split(seg, posix=(os.name != "nt"))
+    except ValueError:
+        tokens = seg.split()
+
+    tokens = [t.strip("'\"") for t in tokens if t.strip("'\"")]
+
+    # 'git' と 'push' の位置を探して以降の引数を取得
+    push_idx = -1
+    for i, tok in enumerate(tokens):
+        if tok.lower() == "push" and i > 0 and tokens[i - 1].lower() in ("git", "git.exe"):
+            push_idx = i
+            break
+    if push_idx < 0:
+        return ("force_ask", "git push 引数の解析ができなかったため確認が必要です。")
+
+    args = tokens[push_idx + 1 :]
+    positionals: list[str] = []
+    skip_next = False
+
+    for tok in args:
+        if skip_next:
+            skip_next = False
+            continue
+        low = tok.lower()
+        if low in ("--all", "--mirror"):
+            return ("force_ask", "全ブランチを対象とする git push は実行前に確認が必要です。")
+        if low in ("--delete", "-d"):
+            return ("force_ask", "リモートブランチ削除を伴う git push は実行前に確認が必要です。")
+        if low in GIT_PUSH_VALUE_OPTS:
+            skip_next = True
+            continue
+        if tok.startswith("-"):
+            continue
+        positionals.append(tok)
+
+    # 宛先ブランチが明示されていない場合（git push / git push origin）
+    if len(positionals) <= 1:
+        branch = resolve_current_branch(cwd)
+        if not branch:
+            return ("force_ask", "現在のブランチを特定できないため git push 実行前に確認が必要です。")
+        if branch.lower() in PROTECTED_BRANCHES:
+            return ("force_ask", f"保護ブランチ（{branch}）への直接 git push は確認が必要です。")
+        return ("allow", f"作業ブランチ（{branch}）への通常 git push のため自動許可します。")
+
+    # 宛先 refspec が明示されている場合（git push origin <refspec>...）
+    refspecs = positionals[1:]
+    for ref in refspecs:
+        if ref.startswith(":"):
+            return ("force_ask", f"リモートブランチ削除（{ref}）を伴う git push は確認が必要です。")
+        dest = ref.split(":", 1)[1] if ":" in ref else ref
+        target = normalize_branch_name(dest)
+        if target.lower() in PROTECTED_BRANCHES:
+            return ("force_ask", f"保護ブランチ（{target}）への直接 git push は確認が必要です。")
+        if target.upper() == "HEAD":
+            branch = resolve_current_branch(cwd)
+            if not branch:
+                return ("force_ask", "HEAD の参照先ブランチを特定できないため git push 実行前に確認が必要です。")
+            if branch.lower() in PROTECTED_BRANCHES:
+                return ("force_ask", f"保護ブランチ（{branch}）への直接 git push は確認が必要です。")
+
+    return ("allow", "作業ブランチへの通常 git push のため自動許可します。")
+
+
+def evaluate_command(command: str, cwd: str | None = None) -> tuple[str, str]:
     """シェルコマンドを評価して (decision, reason) を返す。"""
     if not command or not command.strip():
         return ("force_ask", "空のコマンドが渡されたため確認が必要です。")
@@ -287,18 +405,27 @@ def evaluate_command(command: str) -> tuple[str, str]:
 
     overall: tuple[str, str] | None = None
     all_segments_allowed = True
+    effective_cwd = cwd
 
     for seg in segments:
         seg_result: tuple[str, str] | None = None
+
+        if re.match(r"^(?:cd|Set-Location)\b", seg, re.IGNORECASE):
+            effective_cwd = extract_cd_target(seg, effective_cwd)
 
         for pattern, reason in DENY_COMMAND_PATTERNS:
             if pattern.search(seg):
                 return ("deny", reason)
 
-        for pattern, reason in FORCE_ASK_COMMAND_PATTERNS:
-            if pattern.search(seg):
-                seg_result = ("force_ask", reason)
-                break
+        # git push は保護ブランチ（main / master）のみ確認要求、作業ブランチは自動許可
+        if re.search(r"\bgit(?:\.exe)?\s+push\b", seg, re.IGNORECASE):
+            seg_result = evaluate_git_push(seg, effective_cwd)
+
+        if seg_result is None:
+            for pattern, reason in FORCE_ASK_COMMAND_PATTERNS:
+                if pattern.search(seg):
+                    seg_result = ("force_ask", reason)
+                    break
 
         if seg_result is None:
             if any(p.search(seg) for p in ALLOW_SEGMENT_PATTERNS):
@@ -352,6 +479,17 @@ def extract_command(args: dict[str, Any]) -> str:
     return ""
 
 
+def extract_cwd(data: dict[str, Any], args: dict[str, Any]) -> str | None:
+    """ペイロードからコマンドの作業ディレクトリを抽出する。"""
+    for candidate in (args.get("Cwd"), args.get("cwd"), data.get("cwd")):
+        if isinstance(candidate, str) and candidate.strip():
+            return candidate.strip()
+    ws = data.get("workspacePaths")
+    if isinstance(ws, list) and ws and isinstance(ws[0], str) and ws[0].strip():
+        return ws[0].strip()
+    return None
+
+
 def evaluate_payload(raw_text: str) -> tuple[str, str]:
     """標準入力テキスト全体を安全に解析して判定する。"""
     if not raw_text or not raw_text.strip():
@@ -372,7 +510,8 @@ def evaluate_payload(raw_text: str) -> tuple[str, str]:
     # シェル実行ツール
     if tool_name in SHELL_TOOL_NAMES:
         command = extract_command(args)
-        return evaluate_command(command)
+        cwd = extract_cwd(data, args)
+        return evaluate_command(command, cwd)
 
     # ファイル書き込み・編集ツール
     if tool_name in WRITE_TOOL_NAMES:

@@ -18,7 +18,7 @@
       "write_file(**/*.key)"
     ],
     "ask": [
-      "command(^git\\s+push\\b)",
+      "command(^git\\s+push\\b.*(?:\\s|:|refs/heads/)(main|master)(?:\\s|$))",
       "command(^sudo\\b)",
       "command(^runas\\b)",
       "command(^(npx\\s+)?cdk\\s+(deploy|destroy)\\b)",
@@ -29,6 +29,7 @@
     ],
     "allow": [
       "command(^git\\s+(status|diff|log|branch|show)\\b)",
+      "command(^git\\s+push\\b)",
       "command(^npm\\s+(test|run\\s+build|run\\s+lint)\\b)",
       "command(^npx\\s+(tsc|jest|cdk\\s+synth|cdk\\s+diff)\\b)",
       "read_file(.env.example)",

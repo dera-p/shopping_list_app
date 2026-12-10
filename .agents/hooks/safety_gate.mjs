@@ -7,8 +7,15 @@
  * 想定外の入力やパースエラー時もクラッシュせず、安全側（force_ask）へフォールバックする。
  */
 
+import { execFileSync } from 'node:child_process';
 import fs from 'node:fs';
 import path from 'node:path';
+
+// 保護ブランチ（直接プッシュ時に確認を要求する対象）
+const PROTECTED_BRANCHES = new Set(['main', 'master']);
+
+// git push で後続の1引数を値として消費するオプション
+const GIT_PUSH_VALUE_OPTS = new Set(['-o', '--push-option', '--repo', '--receive-pack', '--exec']);
 
 // 判定の優先順位（数値が大きいほど厳格）
 const SEVERITY = {
@@ -83,7 +90,6 @@ const SHELL_WRITE_RE =
 
 // --- FORCE_ASK（確認必須・キャッシュ無視）パターン ---
 const FORCE_ASK_COMMAND_PATTERNS = [
-  [/\bgit\s+push\b/i, 'リモートリポジトリへの git push は実行前に確認が必要です。'],
   [
     /(?:^|\s)(?:sudo|su|runas)\b|Start-Process\b.*-Verb\s+RunAs\b/i,
     '管理者権限への昇格を伴うコマンドは確認が必要です。',
@@ -180,7 +186,117 @@ function splitCommandSegments(command) {
     .filter(Boolean);
 }
 
-function evaluateCommand(command) {
+function tokenizeSegment(seg) {
+  const matches = seg.match(/"[^"]*"|'[^']*'|\S+/g) ?? [];
+  return matches.map((t) => t.replace(/^['"]|['"]$/g, '')).filter(Boolean);
+}
+
+function resolveCurrentBranch(cwd) {
+  const targetCwd = cwd && fs.existsSync(cwd) ? cwd : undefined;
+  try {
+    const out = execFileSync('git', ['rev-parse', '--abbrev-ref', 'HEAD'], {
+      cwd: targetCwd,
+      encoding: 'utf8',
+      timeout: 2000,
+      stdio: ['ignore', 'pipe', 'ignore'],
+    });
+    const branch = out.trim();
+    if (branch && branch !== 'HEAD') return branch;
+  } catch {
+    return null;
+  }
+  return null;
+}
+
+function normalizeBranchName(ref) {
+  const cleaned = ref.trim().replace(/^['"]|['"]$/g, '');
+  return cleaned.startsWith('refs/heads/') ? cleaned.slice('refs/heads/'.length) : cleaned;
+}
+
+function extractCdTarget(seg, currentCwd) {
+  const match = seg.match(/^(?:cd|Set-Location)\s+(?:-Path\s+)?(.+)$/i);
+  if (!match) return currentCwd;
+  const raw = match[1].trim().replace(/^['"]|['"]$/g, '');
+  if (!raw) return currentCwd;
+  if (path.isAbsolute(raw)) return raw;
+  const base = currentCwd || process.cwd();
+  return path.resolve(base, raw);
+}
+
+function evaluateGitPush(seg, cwd) {
+  const tokens = tokenizeSegment(seg);
+  const pushIdx = tokens.findIndex(
+    (tok, i) => tok.toLowerCase() === 'push' && i > 0 && ['git', 'git.exe'].includes(tokens[i - 1].toLowerCase())
+  );
+  if (pushIdx < 0) {
+    return ['force_ask', 'git push 引数の解析ができなかったため確認が必要です。'];
+  }
+
+  const args = tokens.slice(pushIdx + 1);
+  const positionals = [];
+  let skipNext = false;
+
+  for (const tok of args) {
+    if (skipNext) {
+      skipNext = false;
+      continue;
+    }
+    const low = tok.toLowerCase();
+    if (low === '--all' || low === '--mirror') {
+      return ['force_ask', '全ブランチを対象とする git push は実行前に確認が必要です。'];
+    }
+    if (low === '--delete' || low === '-d') {
+      return ['force_ask', 'リモートブランチ削除を伴う git push は実行前に確認が必要です。'];
+    }
+    if (GIT_PUSH_VALUE_OPTS.has(low)) {
+      skipNext = true;
+      continue;
+    }
+    if (tok.startsWith('-')) {
+      continue;
+    }
+    positionals.push(tok);
+  }
+
+  // 宛先ブランチが明示されていない場合（git push / git push origin）
+  if (positionals.length <= 1) {
+    const branch = resolveCurrentBranch(cwd);
+    if (!branch) {
+      return ['force_ask', '現在のブランチを特定できないため git push 実行前に確認が必要です。'];
+    }
+    if (PROTECTED_BRANCHES.has(branch.toLowerCase())) {
+      return ['force_ask', `保護ブランチ（${branch}）への直接 git push は確認が必要です。`];
+    }
+    return ['allow', `作業ブランチ（${branch}）への通常 git push のため自動許可します。`];
+  }
+
+  // 宛先 refspec が明示されている場合（git push origin <refspec>...）
+  const refspecs = positionals.slice(1);
+  for (const ref of refspecs) {
+    if (ref.startsWith(':')) {
+      return ['force_ask', `リモートブランチ削除（${ref}）を伴う git push は確認が必要です。`];
+    }
+    const colonIdx = ref.indexOf(':');
+    const dest = colonIdx >= 0 ? ref.slice(colonIdx + 1) : ref;
+    const target = normalizeBranchName(dest);
+    if (PROTECTED_BRANCHES.has(target.toLowerCase())) {
+      return ['force_ask', `保護ブランチ（${target}）への直接 git push は確認が必要です。`];
+    }
+    if (target.toUpperCase() === 'HEAD') {
+      const branch = resolveCurrentBranch(cwd);
+      if (!branch) {
+        return ['force_ask', 'HEAD の参照先ブランチを特定できないため git push 実行前に確認が必要です。'];
+      }
+      if (PROTECTED_BRANCHES.has(branch.toLowerCase())) {
+        return ['force_ask', `保護ブランチ（${branch}）への直接 git push は確認が必要です。`];
+      }
+    }
+  }
+
+  return ['allow', '作業ブランチへの通常 git push のため自動許可します。'];
+}
+
+function evaluateCommand(command, cwd = null) {
   if (!command || !command.trim()) {
     return ['force_ask', '空のコマンドが渡されたため確認が必要です。'];
   }
@@ -222,18 +338,30 @@ function evaluateCommand(command) {
 
   let overall = null;
   let allAllowed = true;
+  let effectiveCwd = cwd;
 
   for (const seg of segments) {
     let segResult = null;
+
+    if (/^(?:cd|Set-Location)\b/i.test(seg)) {
+      effectiveCwd = extractCdTarget(seg, effectiveCwd);
+    }
 
     for (const [pattern, reason] of DENY_COMMAND_PATTERNS) {
       if (pattern.test(seg)) return ['deny', reason];
     }
 
-    for (const [pattern, reason] of FORCE_ASK_COMMAND_PATTERNS) {
-      if (pattern.test(seg)) {
-        segResult = ['force_ask', reason];
-        break;
+    // git push は保護ブランチ（main / master）のみ確認要求、作業ブランチは自動許可
+    if (/\bgit(?:\.exe)?\s+push\b/i.test(seg)) {
+      segResult = evaluateGitPush(seg, effectiveCwd);
+    }
+
+    if (segResult === null) {
+      for (const [pattern, reason] of FORCE_ASK_COMMAND_PATTERNS) {
+        if (pattern.test(seg)) {
+          segResult = ['force_ask', reason];
+          break;
+        }
       }
     }
 
@@ -292,6 +420,16 @@ function extractCommand(args) {
   return '';
 }
 
+function extractCwd(data, args) {
+  for (const candidate of [args.Cwd, args.cwd, data.cwd]) {
+    if (typeof candidate === 'string' && candidate.trim()) return candidate.trim();
+  }
+  if (Array.isArray(data.workspacePaths) && typeof data.workspacePaths[0] === 'string' && data.workspacePaths[0].trim()) {
+    return data.workspacePaths[0].trim();
+  }
+  return null;
+}
+
 function evaluatePayload(rawText) {
   if (!rawText || !rawText.trim()) {
     return ['force_ask', 'フック入力が空のため安全側で確認を求めます。'];
@@ -314,7 +452,7 @@ function evaluatePayload(rawText) {
   }
 
   if (SHELL_TOOL_NAMES.has(toolName)) {
-    return evaluateCommand(extractCommand(args));
+    return evaluateCommand(extractCommand(args), extractCwd(data, args));
   }
 
   if (WRITE_TOOL_NAMES.has(toolName)) {
