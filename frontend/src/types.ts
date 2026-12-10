@@ -5,3 +5,11 @@ export interface Item {
   createdAt?: string;
   updatedAt?: string;
 }
+
+export interface Sheet {
+  id: string;
+  name: string;
+  isDefault: boolean;
+  createdAt?: string;
+  updatedAt?: string;
+}
