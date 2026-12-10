@@ -150,10 +150,11 @@ FORCE_ASK_COMMAND_PATTERNS: list[tuple[re.Pattern[str], str]] = [
         re.compile(
             r"\baws\s+\S+\s+(?:delete|terminate|drop|destroy|put|create|update|remove|revoke|attach|detach)-[a-z0-9-]+\b"
             r"|\bgh\s+(?:secret|variable)\s+(?:set|delete|remove)\b"
-            r"|\bgh\s+repo\s+delete\b",
+            r"|\bgh\s+repo\s+delete\b"
+            r"|\bgh\s+pr\s+merge\b",
             re.IGNORECASE,
         ),
-        "クラウドまたはリポジトリ設定を変更するコマンドは確認が必要です。",
+        "クラウド・リポジトリ設定変更または本番デプロイを伴う PR マージは確認が必要です。",
     ),
 ]
 

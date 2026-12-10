@@ -24,6 +24,7 @@
       "command(^(npx\\s+)?cdk\\s+(deploy|destroy)\\b)",
       "command(^aws\\s+.*(delete|terminate|drop|put|create|update))",
       "command(^gh\\s+secret\\s+(set|delete)\\b)",
+      "command(^gh\\s+pr\\s+merge\\b)",
       "read_file(.env)",
       "read_file(**/.env)"
     ],
