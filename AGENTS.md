@@ -25,6 +25,7 @@
 
 詳細手順はコンテキスト汚染を防ぐため、該当タスク着手時にのみ読み込むこと。
 
+- **Issue 駆動の自動実装（Issue 起票〜実装〜PR 作成）**: [issue-driven-dev](.agents/skills/issue-driven-dev/SKILL.md)
 - **設計・ディレクトリ責務・依存ルール**: [architecture](.agents/skills/architecture/SKILL.md)
 - **検証コマンド・テスト・自己レビュー基準**: [testing-and-review](.agents/skills/testing-and-review/SKILL.md)
 - **AWS CDK・GitHub Actions OIDC デプロイ手順**: [aws-cdk-deploy](.agents/skills/aws-cdk-deploy/SKILL.md)

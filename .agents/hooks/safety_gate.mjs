@@ -99,8 +99,8 @@ const FORCE_ASK_COMMAND_PATTERNS = [
     'クラウドリソースや本番環境へのデプロイ・破壊操作は確認が必要です。',
   ],
   [
-    /\baws\s+\S+\s+(?:delete|terminate|drop|destroy|put|create|update|remove|revoke|attach|detach)-[a-z0-9-]+\b|\bgh\s+(?:secret|variable)\s+(?:set|delete|remove)\b|\bgh\s+repo\s+delete\b/i,
-    'クラウドまたはリポジトリ設定を変更するコマンドは確認が必要です。',
+    /\baws\s+\S+\s+(?:delete|terminate|drop|destroy|put|create|update|remove|revoke|attach|detach)-[a-z0-9-]+\b|\bgh\s+(?:secret|variable)\s+(?:set|delete|remove)\b|\bgh\s+repo\s+delete\b|\bgh\s+pr\s+merge\b/i,
+    'クラウド・リポジトリ設定変更または本番デプロイを伴う PR マージは確認が必要です。',
   ],
 ];
 

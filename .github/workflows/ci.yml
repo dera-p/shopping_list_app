@@ -1,0 +1,53 @@
+name: PR CI Check
+
+on:
+  pull_request:
+    branches:
+      - master
+  workflow_dispatch:
+
+# 同一PRへの連続push時は古い実行をキャンセルして最新のみ検証
+concurrency:
+  group: ci-${{ github.workflow }}-${{ github.ref }}
+  cancel-in-progress: true
+
+permissions:
+  contents: read
+
+jobs:
+  verify:
+    runs-on: ubuntu-latest
+    steps:
+      - name: リポジトリのチェックアウト
+        uses: actions/checkout@v4
+
+      - name: Node.js のセットアップ
+        uses: actions/setup-node@v4
+        with:
+          node-version: '22'
+          cache: 'npm'
+          cache-dependency-path: |
+            package-lock.json
+            frontend/package-lock.json
+
+      - name: CDK 依存関係のインストール
+        run: npm ci --legacy-peer-deps
+
+      - name: フロントエンド依存関係のインストール
+        working-directory: frontend
+        run: npm ci
+
+      - name: フロントエンドの型チェック・ビルド
+        working-directory: frontend
+        env:
+          VITE_LIFF_ID: ci-dummy-liff-id
+        run: npm run build
+
+      - name: CDK TypeScript のビルド
+        run: npm run build
+
+      - name: CDK テンプレート合成検証
+        run: npx cdk synth --quiet
+
+      - name: ユニットテストの実行
+        run: npm test
