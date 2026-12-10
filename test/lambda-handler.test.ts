@@ -49,4 +49,21 @@ describe('lambda handler PUT __sheets__ 保護', () => {
     expect(sendSpy).toHaveBeenCalledTimes(1);
     expect(result.statusCode).toBe(200);
   });
+
+  test('削除済みの通常アイテムへの PUT は ConditionExpression 付きで 404 を返すこと', async () => {
+    const sendSpy = jest.spyOn(DynamoDBDocumentClient.prototype, 'send').mockImplementation(async (command: unknown) => {
+      const updateCmd = command as UpdateCommand;
+      expect(updateCmd.input.ConditionExpression).toBe(
+        'attribute_exists(listId) AND attribute_exists(itemId)'
+      );
+      const err = new Error('The conditional request failed');
+      err.name = 'ConditionalCheckFailedException';
+      throw err;
+    });
+
+    const result = await handler(createPutEvent('/lists/myFamilyList/items/deleted-item', { done: true }));
+
+    expect(sendSpy).toHaveBeenCalledTimes(1);
+    expect(result.statusCode).toBe(404);
+  });
 });

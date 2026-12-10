@@ -161,8 +161,8 @@ export const handler = async (event: APIGatewayProxyEvent): Promise<APIGatewayPr
                         };
                     }
 
-                    // 追加シート（__sheets__ 配下のデフォルトシート以外）は存在する場合のみ更新し、削除済みシートの復活を防ぐ
-                    const requireExistingSheet = listId === '__sheets__' && itemId !== 'myFamilyList';
+                    // デフォルトシート（__sheets__/myFamilyList）の初回 Upsert を除き、存在しないキーへの更新で削除済み項目が復活するのを防ぐ
+                    const allowUpsert = listId === '__sheets__' && itemId === 'myFamilyList';
 
                     const command = new UpdateCommand({
                         TableName: TABLE_NAME,
@@ -170,7 +170,7 @@ export const handler = async (event: APIGatewayProxyEvent): Promise<APIGatewayPr
                         UpdateExpression: 'SET ' + updateExpressionParts.join(', '),
                         ExpressionAttributeNames: expressionAttributeNames,
                         ExpressionAttributeValues: expressionAttributeValues,
-                        ...(requireExistingSheet
+                        ...(!allowUpsert
                             ? { ConditionExpression: 'attribute_exists(listId) AND attribute_exists(itemId)' }
                             : {}),
                         ReturnValues: "ALL_NEW", // 更新後のアイテムを返す

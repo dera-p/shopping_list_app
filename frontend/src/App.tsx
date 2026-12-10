@@ -55,7 +55,10 @@ const App: React.FC = () => {
   const sheetsRequestSeqRef = useRef<number>(0);
   const itemsRequestSeqRef = useRef<Record<string, number>>({});
   const itemMutationSeqRef = useRef<Record<string, number>>({});
+  const itemMutationQueueRef = useRef<Record<string, Promise<void>>>({});
   const pendingMutationsBySheetRef = useRef<Record<string, number>>({});
+  const resyncNeededBySheetRef = useRef<Record<string, boolean>>({});
+  const loadedSheetsRef = useRef<Record<string, boolean>>({});
 
   useEffect(() => {
     // LIFF 初期化
@@ -122,6 +125,7 @@ const App: React.FC = () => {
         if (itemsRequestSeqRef.current[sheetId] !== reqSeq) {
           return;
         }
+        loadedSheetsRef.current[sheetId] = true;
         setItemsBySheet((prev) => ({
           ...prev,
           [sheetId]: loadedItems,
@@ -212,13 +216,32 @@ const App: React.FC = () => {
     itemsRequestSeqRef.current[sheetId] = (itemsRequestSeqRef.current[sheetId] ?? 0) + 1;
   };
 
-  const endSheetMutation = (sheetId: string) => {
+  const endSheetMutation = async (sheetId: string) => {
     const next = Math.max(0, (pendingMutationsBySheetRef.current[sheetId] ?? 1) - 1);
     pendingMutationsBySheetRef.current[sheetId] = next;
+    // 当該シートの全進行中操作が完了したタイミングで、予約済みの再同期を確実に実行する
+    if (next === 0 && resyncNeededBySheetRef.current[sheetId]) {
+      resyncNeededBySheetRef.current[sheetId] = false;
+      await loadItems(sheetId);
+    }
+  };
+
+  // 同一アイテムへの PUT / DELETE を発行順に直列化し、順序逆転や削除済み復活を防ぐ
+  const enqueueItemMutation = (mutationKey: string, task: () => Promise<void>): Promise<void> => {
+    const prev = itemMutationQueueRef.current[mutationKey] ?? Promise.resolve();
+    const next = prev.catch(() => undefined).then(task);
+    const tracked = next.finally(() => {
+      if (itemMutationQueueRef.current[mutationKey] === tracked) {
+        delete itemMutationQueueRef.current[mutationKey];
+      }
+    });
+    itemMutationQueueRef.current[mutationKey] = tracked;
+    return tracked;
   };
 
   const addItem = async (text: string) => {
     const targetSheetId = activeSheetId;
+    const needsInitialSnapshot = !loadedSheetsRef.current[targetSheetId];
     beginSheetMutation(targetSheetId);
     try {
       const response = await fetch(`${apiUrl}/lists/${encodeURIComponent(targetSheetId)}/items`, {
@@ -232,48 +255,47 @@ const App: React.FC = () => {
         ...prev,
         [targetSheetId]: upsertItem(prev[targetSheetId], created),
       }));
+      // 未読込シートへ追加した場合は不完全なキャッシュを残さないよう全件再同期を予約
+      if (needsInitialSnapshot) {
+        resyncNeededBySheetRef.current[targetSheetId] = true;
+      }
     } catch (error) {
       console.error('Error adding item:', error);
+      resyncNeededBySheetRef.current[targetSheetId] = true;
     } finally {
-      endSheetMutation(targetSheetId);
+      await endSheetMutation(targetSheetId);
     }
   };
 
   const deleteItem = async (itemId: string) => {
     const targetSheetId = activeSheetId;
     const mutationKey = `${targetSheetId}:${itemId}`;
-    const reqSeq = (itemMutationSeqRef.current[mutationKey] ?? 0) + 1;
-    itemMutationSeqRef.current[mutationKey] = reqSeq;
+    itemMutationSeqRef.current[mutationKey] = (itemMutationSeqRef.current[mutationKey] ?? 0) + 1;
 
+    // UI は即時更新し、ネットワーク削除のみ同一アイテム単位で直列実行する
     beginSheetMutation(targetSheetId);
     setItemsBySheet((prev) => ({
       ...prev,
       [targetSheetId]: applyOptimisticDelete(prev[targetSheetId], itemId),
     }));
 
-    let failed = false;
-    try {
-      const response = await fetch(
-        `${apiUrl}/lists/${encodeURIComponent(targetSheetId)}/items/${encodeURIComponent(itemId)}`,
-        {
-          method: 'DELETE',
-          headers: buildHeaders(),
-        }
-      );
-      if (!response.ok) throw new Error('Failed to delete item.');
-    } catch (error) {
-      failed = true;
-      console.error('Error deleting item:', error);
-    } finally {
-      endSheetMutation(targetSheetId);
-      if (
-        failed &&
-        itemMutationSeqRef.current[mutationKey] === reqSeq &&
-        (pendingMutationsBySheetRef.current[targetSheetId] ?? 0) === 0
-      ) {
-        await loadItems(targetSheetId);
+    await enqueueItemMutation(mutationKey, async () => {
+      try {
+        const response = await fetch(
+          `${apiUrl}/lists/${encodeURIComponent(targetSheetId)}/items/${encodeURIComponent(itemId)}`,
+          {
+            method: 'DELETE',
+            headers: buildHeaders(),
+          }
+        );
+        if (!response.ok) throw new Error('Failed to delete item.');
+      } catch (error) {
+        console.error('Error deleting item:', error);
+        resyncNeededBySheetRef.current[targetSheetId] = true;
+      } finally {
+        await endSheetMutation(targetSheetId);
       }
-    }
+    });
   };
 
   const toggleDone = async (itemId: string, done: boolean) => {
@@ -282,44 +304,43 @@ const App: React.FC = () => {
     const reqSeq = (itemMutationSeqRef.current[mutationKey] ?? 0) + 1;
     itemMutationSeqRef.current[mutationKey] = reqSeq;
 
+    // UI は即時更新し、ネットワーク更新のみ同一アイテム単位で直列実行する
     beginSheetMutation(targetSheetId);
     setItemsBySheet((prev) => ({
       ...prev,
       [targetSheetId]: applyOptimisticToggle(prev[targetSheetId], itemId, done),
     }));
 
-    let failed = false;
-    try {
-      const response = await fetch(
-        `${apiUrl}/lists/${encodeURIComponent(targetSheetId)}/items/${encodeURIComponent(itemId)}`,
-        {
-          method: 'PUT',
-          headers: buildHeaders(true),
-          body: JSON.stringify({ done }),
+    await enqueueItemMutation(mutationKey, async () => {
+      try {
+        const response = await fetch(
+          `${apiUrl}/lists/${encodeURIComponent(targetSheetId)}/items/${encodeURIComponent(itemId)}`,
+          {
+            method: 'PUT',
+            headers: buildHeaders(true),
+            body: JSON.stringify({ done }),
+          }
+        );
+        if (response.status === 404) {
+          resyncNeededBySheetRef.current[targetSheetId] = true;
+          return;
         }
-      );
-      if (!response.ok) throw new Error('Failed to update item.');
-      const updated: Item = await response.json();
-      // 同一アイテムへさらに新しい操作（再トグル・削除）が入っていない場合のみサーバー確定値で同期
-      if (itemMutationSeqRef.current[mutationKey] === reqSeq && updated?.itemId) {
-        setItemsBySheet((prev) => ({
-          ...prev,
-          [targetSheetId]: upsertItem(prev[targetSheetId], updated),
-        }));
+        if (!response.ok) throw new Error('Failed to update item.');
+        const updated: Item = await response.json();
+        // 同一アイテムへさらに新しい操作（再トグル・削除）が入っていない場合のみサーバー確定値で同期
+        if (itemMutationSeqRef.current[mutationKey] === reqSeq && updated?.itemId) {
+          setItemsBySheet((prev) => ({
+            ...prev,
+            [targetSheetId]: upsertItem(prev[targetSheetId], updated),
+          }));
+        }
+      } catch (error) {
+        console.error('Error updating item:', error);
+        resyncNeededBySheetRef.current[targetSheetId] = true;
+      } finally {
+        await endSheetMutation(targetSheetId);
       }
-    } catch (error) {
-      failed = true;
-      console.error('Error updating item:', error);
-    } finally {
-      endSheetMutation(targetSheetId);
-      if (
-        failed &&
-        itemMutationSeqRef.current[mutationKey] === reqSeq &&
-        (pendingMutationsBySheetRef.current[targetSheetId] ?? 0) === 0
-      ) {
-        await loadItems(targetSheetId);
-      }
-    }
+    });
   };
 
   // 新しい店舗シートを作成して即座に切り替え
@@ -334,6 +355,7 @@ const App: React.FC = () => {
       const created: Item = await response.json();
       await loadSheets();
       if (created.itemId) {
+        loadedSheetsRef.current[created.itemId] = true;
         setItemsBySheet((prev) => ({ ...prev, [created.itemId]: [] }));
         setActiveSheetId(created.itemId);
       }
@@ -406,6 +428,8 @@ const App: React.FC = () => {
       );
       if (!response.ok) throw new Error('Failed to delete sheet.');
 
+      delete loadedSheetsRef.current[sheetId];
+      delete resyncNeededBySheetRef.current[sheetId];
       setItemsBySheet((prev) => {
         const next = { ...prev };
         delete next[sheetId];
