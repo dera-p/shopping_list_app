@@ -7,6 +7,7 @@ import * as origins from 'aws-cdk-lib/aws-cloudfront-origins';
 import * as dynamodb from 'aws-cdk-lib/aws-dynamodb';
 import * as lambda from 'aws-cdk-lib/aws-lambda';
 import * as apigw from 'aws-cdk-lib/aws-apigateway';
+import * as iam from 'aws-cdk-lib/aws-iam';
 import { NodejsFunction } from 'aws-cdk-lib/aws-lambda-nodejs'
 
 
@@ -137,6 +138,55 @@ export class KaimonoListCdkStack extends cdk.Stack {
     new cdk.CfnOutput(this, 'ApiGatewayUrl', {
       value: api.url,
       description: 'The URL of the API Gateway',
+    });
+
+    // 13. GitHub Actions OIDCプロバイダーとデプロイ用IAMロールを作成
+    const githubOidcProvider = new iam.OpenIdConnectProvider(this, 'GitHubOidcProvider', {
+      url: 'https://token.actions.githubusercontent.com',
+      clientIds: ['sts.amazonaws.com'],
+    });
+
+    const githubDeployRole = new iam.Role(this, 'GitHubActionsDeployRole', {
+      roleName: 'KaimonoListGitHubActionsDeployRole',
+      description: 'OIDC role for deploying AWS CDK from GitHub Actions',
+      maxSessionDuration: cdk.Duration.hours(1),
+      assumedBy: new iam.WebIdentityPrincipal(githubOidcProvider.openIdConnectProviderArn, {
+        StringEquals: {
+          'token.actions.githubusercontent.com:aud': 'sts.amazonaws.com',
+          // master ブランチからの実行のみを許可
+          'token.actions.githubusercontent.com:sub': 'repo:dera-p/shopping_list_app:ref:refs/heads/master',
+        },
+      }),
+    });
+
+    // CDK Bootstrap ロールの引き受け権限（最小権限）を付与
+    githubDeployRole.addToPolicy(
+      new iam.PolicyStatement({
+        effect: iam.Effect.ALLOW,
+        actions: ['sts:AssumeRole'],
+        resources: [
+          `arn:aws:iam::${cdk.Stack.of(this).account}:role/cdk-hnb659fds-deploy-role-${cdk.Stack.of(this).account}-${cdk.Stack.of(this).region}`,
+          `arn:aws:iam::${cdk.Stack.of(this).account}:role/cdk-hnb659fds-file-publishing-role-${cdk.Stack.of(this).account}-${cdk.Stack.of(this).region}`,
+          `arn:aws:iam::${cdk.Stack.of(this).account}:role/cdk-hnb659fds-image-publishing-role-${cdk.Stack.of(this).account}-${cdk.Stack.of(this).region}`,
+          `arn:aws:iam::${cdk.Stack.of(this).account}:role/cdk-hnb659fds-lookup-role-${cdk.Stack.of(this).account}-${cdk.Stack.of(this).region}`,
+        ],
+      })
+    );
+
+    // CDK Bootstrap バージョン参照用の権限を付与
+    githubDeployRole.addToPolicy(
+      new iam.PolicyStatement({
+        effect: iam.Effect.ALLOW,
+        actions: ['ssm:GetParameter'],
+        resources: [
+          `arn:aws:ssm:${cdk.Stack.of(this).region}:${cdk.Stack.of(this).account}:parameter/cdk-bootstrap/hnb659fds/version`,
+        ],
+      })
+    );
+
+    new cdk.CfnOutput(this, 'GitHubActionsDeployRoleArn', {
+      value: githubDeployRole.roleArn,
+      description: 'IAM role ARN for GitHub Actions AWS_ROLE_ARN secret',
     });
   }
 }

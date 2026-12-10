@@ -1,0 +1,58 @@
+name: Deploy to AWS
+
+on:
+  push:
+    branches:
+      - master
+  workflow_dispatch:
+
+# CloudFormation デプロイの競合を防ぐため同時実行を直列化
+concurrency:
+  group: deploy-production
+  cancel-in-progress: false
+
+# OIDC 認証に必要な最小権限を付与
+permissions:
+  id-token: write
+  contents: read
+
+jobs:
+  deploy:
+    runs-on: ubuntu-latest
+    steps:
+      - name: リポジトリのチェックアウト
+        uses: actions/checkout@v4
+
+      - name: Node.js のセットアップ
+        uses: actions/setup-node@v4
+        with:
+          node-version: '22'
+          cache: 'npm'
+          cache-dependency-path: |
+            package-lock.json
+            frontend/package-lock.json
+
+      - name: CDK 依存関係のインストール
+        run: npm ci
+
+      - name: フロントエンド依存関係のインストール
+        working-directory: frontend
+        run: npm ci
+
+      - name: フロントエンドのビルド
+        working-directory: frontend
+        env:
+          VITE_LIFF_ID: ${{ secrets.VITE_LIFF_ID }}
+        run: npm run build
+
+      - name: CDK TypeScript のビルド
+        run: npm run build
+
+      - name: AWS 認証 (OIDC)
+        uses: aws-actions/configure-aws-credentials@v4
+        with:
+          role-to-assume: ${{ secrets.AWS_ROLE_ARN }}
+          aws-region: ap-northeast-1
+
+      - name: AWS CDK デプロイ
+        run: npx cdk deploy --require-approval never
