@@ -1,6 +1,7 @@
 import React from 'react';
 import { Item } from './types';
 import ShoppingListItem from './ShoppingListItem';
+import { sortItems } from './utils/sortItems';
 
 interface ShoppingListProps {
   items: Item[];
@@ -9,9 +10,11 @@ interface ShoppingListProps {
 }
 
 const ShoppingList: React.FC<ShoppingListProps> = ({ items, onToggleDone, onDeleteItem }) => {
+  const sortedItems = sortItems(items);
+
   return (
     <ul className="space-y-3">
-      {items.map(item => (
+      {sortedItems.map(item => (
         <ShoppingListItem
           key={item.itemId}
           item={item}
