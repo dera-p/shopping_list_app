@@ -1,0 +1,17 @@
+{
+  "safety-gate": {
+    "enabled": true,
+    "PreToolUse": [
+      {
+        "matcher": "run_command|write_file|edit_file|read_file",
+        "hooks": [
+          {
+            "type": "command",
+            "command": "python3 ./hooks/safety_gate.py",
+            "timeout": 10
+          }
+        ]
+      }
+    ]
+  }
+}

@@ -1,0 +1,52 @@
+{
+  "$schema": "https://antigravity.google/schemas/v1/settings.json",
+  "permissions": {
+    "evaluationOrder": [
+      "deny",
+      "ask",
+      "allow"
+    ],
+    "deny": [
+      "command(^rm\\s+.*(-[a-zA-Z]*r[a-zA-Z]*f|-[a-zA-Z]*f[a-zA-Z]*r|--recursive.*--force|--force.*--recursive).*(\\s+/(?:\\*|$)|\\s+~(?:/|$)))",
+      "command(^Remove-Item\\s+.*-Recurse.*-Force.*([A-Za-z]:\\\\|\\\\|~|\\$env:USERPROFILE))",
+      "command(^git\\s+push\\b.*(--force\\b|--force-with-lease\\b|--force-if-includes\\b|\\s-f\\b))",
+      "write_file(.env)",
+      "write_file(**/.env)",
+      "write_file(**/.env.local)",
+      "write_file(**/.env.production)",
+      "write_file(**/*.pem)",
+      "write_file(**/*.key)"
+    ],
+    "ask": [
+      "command(^git\\s+push\\b)",
+      "command(^sudo\\b)",
+      "command(^runas\\b)",
+      "command(^(npx\\s+)?cdk\\s+(deploy|destroy)\\b)",
+      "command(^aws\\s+.*(delete|terminate|drop|put|create|update))",
+      "command(^gh\\s+secret\\s+(set|delete)\\b)",
+      "read_file(.env)",
+      "read_file(**/.env)"
+    ],
+    "allow": [
+      "command(^git\\s+(status|diff|log|branch|show)\\b)",
+      "command(^npm\\s+(test|run\\s+build|run\\s+lint)\\b)",
+      "command(^npx\\s+(tsc|jest|cdk\\s+synth|cdk\\s+diff)\\b)",
+      "read_file(.env.example)",
+      "read_file(**/.env.example)"
+    ]
+  },
+  "hooks": {
+    "PreToolUse": [
+      {
+        "matcher": "run_command|run_shell_command|write_file|edit_file|read_file",
+        "hooks": [
+          {
+            "type": "command",
+            "command": "python3 .agents/hooks/safety_gate.py",
+            "timeout": 10
+          }
+        ]
+      }
+    ]
+  }
+}
