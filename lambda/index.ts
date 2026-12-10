@@ -161,20 +161,37 @@ export const handler = async (event: APIGatewayProxyEvent): Promise<APIGatewayPr
                         };
                     }
 
+                    // 追加シート（__sheets__ 配下のデフォルトシート以外）は存在する場合のみ更新し、削除済みシートの復活を防ぐ
+                    const requireExistingSheet = listId === '__sheets__' && itemId !== 'myFamilyList';
+
                     const command = new UpdateCommand({
                         TableName: TABLE_NAME,
                         Key: { listId, itemId },
                         UpdateExpression: 'SET ' + updateExpressionParts.join(', '),
                         ExpressionAttributeNames: expressionAttributeNames,
                         ExpressionAttributeValues: expressionAttributeValues,
+                        ...(requireExistingSheet
+                            ? { ConditionExpression: 'attribute_exists(listId) AND attribute_exists(itemId)' }
+                            : {}),
                         ReturnValues: "ALL_NEW", // 更新後のアイテムを返す
                     });
-                    const { Attributes } = await docClient.send(command);
-                    return {
-                        statusCode: 200,
-                        headers: { 'Access-Control-Allow-Origin': '*' },
-                        body: JSON.stringify(Attributes),
-                    };
+                    try {
+                        const { Attributes } = await docClient.send(command);
+                        return {
+                            statusCode: 200,
+                            headers: { 'Access-Control-Allow-Origin': '*' },
+                            body: JSON.stringify(Attributes),
+                        };
+                    } catch (updateError: any) {
+                        if (updateError?.name === 'ConditionalCheckFailedException') {
+                            return {
+                                statusCode: 404,
+                                headers: { 'Access-Control-Allow-Origin': '*' },
+                                body: JSON.stringify({ message: 'Item not found' }),
+                            };
+                        }
+                        throw updateError;
+                    }
                 }
                 break;
 
