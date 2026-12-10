@@ -11,6 +11,11 @@ import {
   normalizeSheets,
   resolveNextSheetIndex,
 } from './utils/sheets';
+import {
+  applyOptimisticDelete,
+  applyOptimisticToggle,
+  upsertItem,
+} from './utils/optimisticItems';
 
 import liff from '@line/liff';
 
@@ -49,6 +54,8 @@ const App: React.FC = () => {
   const touchStartRef = useRef<{ x: number; y: number } | null>(null);
   const sheetsRequestSeqRef = useRef<number>(0);
   const itemsRequestSeqRef = useRef<Record<string, number>>({});
+  const itemMutationSeqRef = useRef<Record<string, number>>({});
+  const pendingMutationsBySheetRef = useRef<Record<string, number>>({});
 
   useEffect(() => {
     // LIFF 初期化
@@ -139,15 +146,48 @@ const App: React.FC = () => {
     saveActiveSheetId(activeSheetId);
   }, [hasLoadedSheets, activeSheetId]);
 
-  // 初回ロードおよび 5 秒間隔のリアルタイム同期
+  // 初回ロードおよび 5 秒間隔のリアルタイム同期（バックグラウンド時はポーリング停止・復帰時に即再同期）
   useEffect(() => {
-    loadSheets();
-    loadItems(activeSheetId);
-    const intervalId = setInterval(() => {
+    let intervalId: ReturnType<typeof setInterval> | null = null;
+
+    const syncNow = () => {
       loadSheets();
-      loadItems(activeSheetId);
-    }, 5000);
-    return () => clearInterval(intervalId);
+      if ((pendingMutationsBySheetRef.current[activeSheetId] ?? 0) === 0) {
+        loadItems(activeSheetId);
+      }
+    };
+
+    const stopPolling = () => {
+      if (intervalId !== null) {
+        clearInterval(intervalId);
+        intervalId = null;
+      }
+    };
+
+    const startPolling = () => {
+      stopPolling();
+      intervalId = setInterval(syncNow, 5000);
+    };
+
+    const handleVisibilityChange = () => {
+      if (document.visibilityState === 'hidden') {
+        stopPolling();
+      } else {
+        syncNow();
+        startPolling();
+      }
+    };
+
+    if (document.visibilityState !== 'hidden') {
+      syncNow();
+      startPolling();
+    }
+
+    document.addEventListener('visibilitychange', handleVisibilityChange);
+    return () => {
+      stopPolling();
+      document.removeEventListener('visibilitychange', handleVisibilityChange);
+    };
   }, [activeSheetId, loadSheets, loadItems]);
 
   const activeItems = itemsBySheet[activeSheetId] ?? [];
@@ -165,8 +205,21 @@ const App: React.FC = () => {
     return counts;
   }, [itemsBySheet]);
 
+  const beginSheetMutation = (sheetId: string) => {
+    pendingMutationsBySheetRef.current[sheetId] =
+      (pendingMutationsBySheetRef.current[sheetId] ?? 0) + 1;
+    // 進行中の古い GET レスポンスが楽観的更新を上書きしないよう世代番号を進める
+    itemsRequestSeqRef.current[sheetId] = (itemsRequestSeqRef.current[sheetId] ?? 0) + 1;
+  };
+
+  const endSheetMutation = (sheetId: string) => {
+    const next = Math.max(0, (pendingMutationsBySheetRef.current[sheetId] ?? 1) - 1);
+    pendingMutationsBySheetRef.current[sheetId] = next;
+  };
+
   const addItem = async (text: string) => {
     const targetSheetId = activeSheetId;
+    beginSheetMutation(targetSheetId);
     try {
       const response = await fetch(`${apiUrl}/lists/${encodeURIComponent(targetSheetId)}/items`, {
         method: 'POST',
@@ -174,14 +227,31 @@ const App: React.FC = () => {
         body: JSON.stringify({ text }),
       });
       if (!response.ok) throw new Error('Failed to add item.');
-      await loadItems(targetSheetId);
+      const created: Item = await response.json();
+      setItemsBySheet((prev) => ({
+        ...prev,
+        [targetSheetId]: upsertItem(prev[targetSheetId], created),
+      }));
     } catch (error) {
       console.error('Error adding item:', error);
+    } finally {
+      endSheetMutation(targetSheetId);
     }
   };
 
   const deleteItem = async (itemId: string) => {
     const targetSheetId = activeSheetId;
+    const mutationKey = `${targetSheetId}:${itemId}`;
+    const reqSeq = (itemMutationSeqRef.current[mutationKey] ?? 0) + 1;
+    itemMutationSeqRef.current[mutationKey] = reqSeq;
+
+    beginSheetMutation(targetSheetId);
+    setItemsBySheet((prev) => ({
+      ...prev,
+      [targetSheetId]: applyOptimisticDelete(prev[targetSheetId], itemId),
+    }));
+
+    let failed = false;
     try {
       const response = await fetch(
         `${apiUrl}/lists/${encodeURIComponent(targetSheetId)}/items/${encodeURIComponent(itemId)}`,
@@ -191,14 +261,34 @@ const App: React.FC = () => {
         }
       );
       if (!response.ok) throw new Error('Failed to delete item.');
-      await loadItems(targetSheetId);
     } catch (error) {
+      failed = true;
       console.error('Error deleting item:', error);
+    } finally {
+      endSheetMutation(targetSheetId);
+      if (
+        failed &&
+        itemMutationSeqRef.current[mutationKey] === reqSeq &&
+        (pendingMutationsBySheetRef.current[targetSheetId] ?? 0) === 0
+      ) {
+        await loadItems(targetSheetId);
+      }
     }
   };
 
   const toggleDone = async (itemId: string, done: boolean) => {
     const targetSheetId = activeSheetId;
+    const mutationKey = `${targetSheetId}:${itemId}`;
+    const reqSeq = (itemMutationSeqRef.current[mutationKey] ?? 0) + 1;
+    itemMutationSeqRef.current[mutationKey] = reqSeq;
+
+    beginSheetMutation(targetSheetId);
+    setItemsBySheet((prev) => ({
+      ...prev,
+      [targetSheetId]: applyOptimisticToggle(prev[targetSheetId], itemId, done),
+    }));
+
+    let failed = false;
     try {
       const response = await fetch(
         `${apiUrl}/lists/${encodeURIComponent(targetSheetId)}/items/${encodeURIComponent(itemId)}`,
@@ -209,9 +299,26 @@ const App: React.FC = () => {
         }
       );
       if (!response.ok) throw new Error('Failed to update item.');
-      await loadItems(targetSheetId);
+      const updated: Item = await response.json();
+      // 同一アイテムへさらに新しい操作（再トグル・削除）が入っていない場合のみサーバー確定値で同期
+      if (itemMutationSeqRef.current[mutationKey] === reqSeq && updated?.itemId) {
+        setItemsBySheet((prev) => ({
+          ...prev,
+          [targetSheetId]: upsertItem(prev[targetSheetId], updated),
+        }));
+      }
     } catch (error) {
+      failed = true;
       console.error('Error updating item:', error);
+    } finally {
+      endSheetMutation(targetSheetId);
+      if (
+        failed &&
+        itemMutationSeqRef.current[mutationKey] === reqSeq &&
+        (pendingMutationsBySheetRef.current[targetSheetId] ?? 0) === 0
+      ) {
+        await loadItems(targetSheetId);
+      }
     }
   };
 
