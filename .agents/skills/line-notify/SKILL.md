@@ -44,7 +44,8 @@ description: >-
   ```
 - 送信結果（宛先人数・成功ステータス）を報告して完了する。
 
-## 補助：CloudWatch Logs からアクセス済み LINE User ID を確認するコマンド
+## 補助：CloudWatch Logs のアクセス済み ID をマスク確認するコマンド
+完全な LINE User ID を端末やチャットログへ露出させないため、確認時はマスクして件数・末尾のみ参照する（`.env` へ登録する実 ID は AWS マネジメントコンソールの CloudWatch Logs `/aws/lambda/KaimonoListApiHandler` から直接確認してローカル設定すること）：
 ```powershell
-aws logs filter-log-events --log-group-name /aws/lambda/KaimonoListApiHandler --filter-pattern '"LINE User ID:"' --limit 20 --query 'events[*].message' --output text
+aws logs filter-log-events --log-group-name /aws/lambda/KaimonoListApiHandler --filter-pattern '"LINE User ID:"' --limit 20 --query 'events[*].message' --output text | ForEach-Object { $_ -replace '(U[0-9a-f]{4})[0-9a-f]{24}([0-9a-f]{4})', '$1...$2' }
 ```

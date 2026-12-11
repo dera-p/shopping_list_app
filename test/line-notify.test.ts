@@ -81,5 +81,34 @@ describe('send-line-update CLI', () => {
     const missingToken = runCli(['--to', USER_A, '--message', 'hello', '--env-path', 'nonexistent.env']);
     expect(missingToken.status).toBe(1);
     expect(missingToken.stderr).toContain('LINE_CHANNEL_ACCESS_TOKEN');
+
+    // 値未指定のオプション（--message --dry-run）を本文扱いせずエラー拒否すること
+    const missingOptVal = runCli(['--to', USER_A, '--message', '--dry-run']);
+    expect(missingOptVal.status).toBe(1);
+    expect(missingOptVal.stderr).toContain('値が指定されていません');
+
+    // LINE_RECIPIENTS 形式エラーに完全な LINE User ID を露出しないこと
+    const malformedRecipients = runCli(['--to', 'all', '--message', 'hello', '--dry-run'], {
+      env: { LINE_RECIPIENTS: USER_A },
+    });
+    expect(malformedRecipients.status).toBe(1);
+    expect(malformedRecipients.stderr).not.toContain(USER_A);
+  });
+
+  test('safety_gate.mjs が文面中の --dry-run 偽装や値欠落オプションで再確認を回避させないこと', () => {
+    const gatePath = path.resolve(process.cwd(), '.agents', 'hooks', 'safety_gate.mjs');
+    const checkGate = (commandLine: string) => {
+      const payload = JSON.stringify({
+        toolCall: { name: 'run_command', args: { CommandLine: commandLine } },
+      });
+      const res = spawnSync(process.execPath, [gatePath], { encoding: 'utf8', input: payload });
+      expect(res.status).toBe(0);
+      return JSON.parse(res.stdout).decision as string;
+    };
+
+    expect(checkGate('node scripts/send-line-update.mjs --to all --message hi')).toBe('force_ask');
+    expect(checkGate('node scripts/send-line-update.mjs --to all --message "変更点: --dry-run を追加"')).toBe('force_ask');
+    expect(checkGate('node scripts/send-line-update.mjs --to all --message --dry-run')).toBe('force_ask');
+    expect(checkGate('node scripts/send-line-update.mjs --to all --message hi --dry-run')).toBe('ask');
   });
 });

@@ -60,17 +60,19 @@ export function parseRecipientsMap(raw) {
   if (!raw || typeof raw !== 'string') {
     return map;
   }
-  for (const entry of raw.split(',')) {
+  for (const [idx, entry] of raw.split(',').entries()) {
     const trimmed = entry.trim();
     if (!trimmed) continue;
     const colonIdx = trimmed.indexOf(':');
     if (colonIdx <= 0) {
-      throw new Error(`LINE_RECIPIENTS の形式が不正です（"名前:ユーザーID" 形式で指定してください）: ${trimmed}`);
+      throw new Error(
+        `LINE_RECIPIENTS の ${idx + 1} 番目のエントリ形式が不正です（"名前:ユーザーID" 形式で指定してください）。`
+      );
     }
     const label = trimmed.slice(0, colonIdx).trim();
     const userId = trimmed.slice(colonIdx + 1).trim();
     if (!label || !LINE_USER_ID_RE.test(userId)) {
-      throw new Error(`LINE_RECIPIENTS のユーザーID形式が不正です（ラベル: ${label || '未指定'}）`);
+      throw new Error(`LINE_RECIPIENTS のユーザーID形式が不正です（${idx + 1} 番目 / ラベル: ${label || '未指定'}）`);
     }
     map.set(label, userId);
   }
@@ -166,6 +168,24 @@ export function maskUserId(userId) {
   return `${userId.slice(0, 5)}...${userId.slice(-4)}`;
 }
 
+const KNOWN_CLI_FLAGS = new Set([
+  '--to',
+  '--message',
+  '-m',
+  '--message-file',
+  '--stdin',
+  '--dry-run',
+  '--env-path',
+]);
+
+function readOptionValue(argv, index, flagName) {
+  const nextVal = argv[index + 1];
+  if (nextVal === undefined || KNOWN_CLI_FLAGS.has(nextVal)) {
+    throw new Error(`オプション ${flagName} の値が指定されていません。`);
+  }
+  return nextVal;
+}
+
 /**
  * CLI 引数をパースする
  */
@@ -182,17 +202,21 @@ export function parseCliArgs(argv) {
   for (let i = 0; i < argv.length; i++) {
     const arg = argv[i];
     if (arg === '--to') {
-      opts.to = argv[++i] ?? '';
+      opts.to = readOptionValue(argv, i, '--to');
+      i++;
     } else if (arg === '--message' || arg === '-m') {
-      opts.message = argv[++i] ?? '';
+      opts.message = readOptionValue(argv, i, arg);
+      i++;
     } else if (arg === '--message-file') {
-      opts.messageFile = argv[++i] ?? '';
+      opts.messageFile = readOptionValue(argv, i, '--message-file');
+      i++;
     } else if (arg === '--stdin') {
       opts.stdin = true;
     } else if (arg === '--dry-run') {
       opts.dryRun = true;
     } else if (arg === '--env-path') {
-      opts.envFile = argv[++i] ?? '';
+      opts.envFile = readOptionValue(argv, i, '--env-path');
+      i++;
     } else {
       throw new Error(`不明なオプションです: ${arg}`);
     }
