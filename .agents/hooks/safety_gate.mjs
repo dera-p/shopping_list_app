@@ -17,6 +17,9 @@ const PROTECTED_BRANCHES = new Set(['main', 'master']);
 // git push で後続の1引数を値として消費するオプション
 const GIT_PUSH_VALUE_OPTS = new Set(['-o', '--push-option', '--repo', '--receive-pack', '--exec']);
 
+// send-line-update.mjs で後続の1引数を値として消費するオプション
+const LINE_NOTIFY_VALUE_OPTS = new Set(['--to', '--message', '-m', '--message-file', '--env-path']);
+
 // 判定の優先順位（数値が大きいほど厳格）
 const SEVERITY = {
   allow: 0,
@@ -296,6 +299,40 @@ function evaluateGitPush(seg, cwd) {
   return ['allow', '作業ブランチへの通常 git push のため自動許可します。'];
 }
 
+// send-line-update.mjs のトークンを解析し、独立した --dry-run フラグがある場合のみ確認対象から外す
+function evaluateLineNotify(seg) {
+  const tokens = tokenizeSegment(seg);
+  const scriptIdx = tokens.findIndex((tok) => /(?:^|[\\/])send-line-update\.mjs$/i.test(tok));
+  if (scriptIdx < 0) {
+    return ['force_ask', 'LINE 送信コマンドの引数を解析できなかったため確認が必要です。'];
+  }
+
+  const args = tokens.slice(scriptIdx + 1);
+  let hasDryRunFlag = false;
+  for (let i = 0; i < args.length; i++) {
+    const low = args[i].toLowerCase();
+    if (LINE_NOTIFY_VALUE_OPTS.has(low)) {
+      const nextVal = args[i + 1];
+      if (!nextVal || nextVal.startsWith('-')) {
+        return ['force_ask', 'LINE 送信オプションの値が不正なため確認が必要です。'];
+      }
+      i++;
+      continue;
+    }
+    if (low === '--dry-run') {
+      hasDryRunFlag = true;
+    }
+  }
+
+  if (hasDryRunFlag) {
+    return ['ask', 'LINE 送信のドライラン（--dry-run）のため通常確認へ委ねます。'];
+  }
+  return [
+    'force_ask',
+    'LINE への実メッセージ送信は宛先と文面の確認が必要です（事前検証には --dry-run を使用してください）。',
+  ];
+}
+
 function evaluateCommand(command, cwd = null) {
   if (!command || !command.trim()) {
     return ['force_ask', '空のコマンドが渡されたため確認が必要です。'];
@@ -354,6 +391,8 @@ function evaluateCommand(command, cwd = null) {
     // git push は保護ブランチ（main / master）のみ確認要求、作業ブランチは自動許可
     if (/\bgit(?:\.exe)?\s+push\b/i.test(seg)) {
       segResult = evaluateGitPush(seg, effectiveCwd);
+    } else if (/\bsend-line-update\.mjs\b/i.test(seg)) {
+      segResult = evaluateLineNotify(seg);
     }
 
     if (segResult === null) {

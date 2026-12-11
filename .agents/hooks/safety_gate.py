@@ -23,6 +23,9 @@ PROTECTED_BRANCHES = {"main", "master"}
 # git push で後続の1引数を値として消費するオプション
 GIT_PUSH_VALUE_OPTS = {"-o", "--push-option", "--repo", "--receive-pack", "--exec"}
 
+# send-line-update.mjs で後続の1引数を値として消費するオプション
+LINE_NOTIFY_VALUE_OPTS = {"--to", "--message", "-m", "--message-file", "--env-path"}
+
 # 判定の優先順位（数値が大きいほど厳格）
 SEVERITY: dict[str, int] = {
     "allow": 0,
@@ -362,6 +365,44 @@ def evaluate_git_push(seg: str, cwd: str | None) -> tuple[str, str]:
     return ("allow", "作業ブランチへの通常 git push のため自動許可します。")
 
 
+def evaluate_line_notify(seg: str) -> tuple[str, str]:
+    """send-line-update.mjs のトークンを解析し、独立した --dry-run フラグがある場合のみ確認対象から外す。"""
+    try:
+        tokens = shlex.split(seg, posix=(os.name != "nt"))
+    except ValueError:
+        return ("force_ask", "LINE 送信コマンドの引数を解析できなかったため確認が必要です。")
+
+    tokens = [t.strip("'\"") for t in tokens if t.strip("'\"")]
+    script_idx = -1
+    for i, tok in enumerate(tokens):
+        if re.search(r"(?:^|[\\/])send-line-update\.mjs$", tok, re.IGNORECASE):
+            script_idx = i
+            break
+    if script_idx < 0:
+        return ("force_ask", "LINE 送信コマンドの引数を解析できなかったため確認が必要です。")
+
+    args = tokens[script_idx + 1 :]
+    has_dry_run = False
+    i = 0
+    while i < len(args):
+        low = args[i].lower()
+        if low in LINE_NOTIFY_VALUE_OPTS:
+            if i + 1 >= len(args) or args[i + 1].startswith("-"):
+                return ("force_ask", "LINE 送信オプションの値が不正なため確認が必要です。")
+            i += 2
+            continue
+        if low == "--dry-run":
+            has_dry_run = True
+        i += 1
+
+    if has_dry_run:
+        return ("ask", "LINE 送信のドライラン（--dry-run）のため通常確認へ委ねます。")
+    return (
+        "force_ask",
+        "LINE への実メッセージ送信は宛先と文面の確認が必要です（事前検証には --dry-run を使用してください）。",
+    )
+
+
 def evaluate_command(command: str, cwd: str | None = None) -> tuple[str, str]:
     """シェルコマンドを評価して (decision, reason) を返す。"""
     if not command or not command.strip():
@@ -421,6 +462,8 @@ def evaluate_command(command: str, cwd: str | None = None) -> tuple[str, str]:
         # git push は保護ブランチ（main / master）のみ確認要求、作業ブランチは自動許可
         if re.search(r"\bgit(?:\.exe)?\s+push\b", seg, re.IGNORECASE):
             seg_result = evaluate_git_push(seg, effective_cwd)
+        elif re.search(r"\bsend-line-update\.mjs\b", seg, re.IGNORECASE):
+            seg_result = evaluate_line_notify(seg)
 
         if seg_result is None:
             for pattern, reason in FORCE_ASK_COMMAND_PATTERNS:
