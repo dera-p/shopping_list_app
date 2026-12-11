@@ -76,13 +76,15 @@ const SheetTabs: React.FC<SheetTabsProps> = ({
 
   const handleAddSubmit = async (e: React.FormEvent) => {
     e.preventDefault();
-    const cleaned = sanitizeSheetName(newSheetName);
+    const submittedValue = newSheetName;
+    const cleaned = sanitizeSheetName(submittedValue);
     if (!cleaned || isSubmitting) return;
 
     setIsSubmitting(true);
     try {
       await onAddSheet(cleaned);
-      setNewSheetName('');
+      // 通信中に次の店舗名を入力し始めていた場合は消さない
+      setNewSheetName((prev) => (prev === submittedValue ? '' : prev));
     } finally {
       setIsSubmitting(false);
     }
