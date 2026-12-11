@@ -435,7 +435,8 @@ const App: React.FC = () => {
         delete next[sheetId];
         return next;
       });
-      setActiveSheetId(DEFAULT_SHEET_ID);
+      // 現在表示中のシートを削除した場合のみデフォルトシートへ戻す
+      setActiveSheetId((prev) => (prev === sheetId ? DEFAULT_SHEET_ID : prev));
       await loadSheets();
     } catch (error) {
       console.error('Error deleting sheet:', error);
