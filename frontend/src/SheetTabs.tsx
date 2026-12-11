@@ -1,4 +1,5 @@
 import React, { useEffect, useRef, useState } from 'react';
+import ConfirmDialog from './ConfirmDialog';
 import { Sheet } from './types';
 import { MAX_SHEET_NAME_LENGTH, sanitizeSheetName } from './utils/sheets';
 
@@ -115,8 +116,12 @@ const SheetTabs: React.FC<SheetTabsProps> = ({
     if (sheet.isDefault) return;
     setRenamingSheetId(null);
     setRenameValue('');
-    setDeletingSheetId(deletingSheetId === sheet.id ? null : sheet.id);
+    setDeletingSheetId(sheet.id);
   };
+
+  const deletingSheet = deletingSheetId
+    ? sheets.find((s) => s.id === deletingSheetId && !s.isDefault) ?? null
+    : null;
 
   const handleConfirmDelete = async (sheetId: string) => {
     if (isSubmitting) return;
@@ -231,7 +236,6 @@ const SheetTabs: React.FC<SheetTabsProps> = ({
           <ul className="space-y-2">
             {sheets.map((sheet) => {
               const isRenaming = renamingSheetId === sheet.id;
-              const isDeleting = deletingSheetId === sheet.id;
               const isActive = sheet.id === activeSheetId;
 
               return (
@@ -314,33 +318,6 @@ const SheetTabs: React.FC<SheetTabsProps> = ({
                       </div>
                     </div>
                   )}
-
-                  {/* 行内削除確認 */}
-                  {isDeleting && !sheet.isDefault && (
-                    <div className="p-2.5 bg-red-50 rounded-lg border border-red-200 flex items-center justify-between gap-2 text-xs">
-                      <span className="text-red-700 font-medium">
-                        中のアイテムも一緒に削除しますか？
-                      </span>
-                      <div className="flex items-center gap-1.5 flex-shrink-0">
-                        <button
-                          type="button"
-                          onClick={() => handleConfirmDelete(sheet.id)}
-                          disabled={isSubmitting}
-                          className="px-2.5 py-1 bg-red-600 text-white rounded-md font-semibold hover:bg-red-700 disabled:opacity-50 cursor-pointer"
-                        >
-                          削除する
-                        </button>
-                        <button
-                          type="button"
-                          onClick={() => setDeletingSheetId(null)}
-                          disabled={isSubmitting}
-                          className="px-2 py-1 text-slate-600 hover:text-slate-800 cursor-pointer"
-                        >
-                          キャンセル
-                        </button>
-                      </div>
-                    </div>
-                  )}
                 </li>
               );
             })}
@@ -372,6 +349,25 @@ const SheetTabs: React.FC<SheetTabsProps> = ({
           </form>
         </section>
       )}
+
+      {/* シート削除確認モーダルダイアログ */}
+      <ConfirmDialog
+        isOpen={deletingSheet !== null}
+        title="シートを削除しますか？"
+        message={
+          deletingSheet
+            ? `「${deletingSheet.name}」と、このシート内のアイテムをすべて削除します。この操作は取り消せません。`
+            : ''
+        }
+        confirmLabel="削除する"
+        isLoading={isSubmitting}
+        onConfirm={() => {
+          if (deletingSheet) {
+            void handleConfirmDelete(deletingSheet.id);
+          }
+        }}
+        onCancel={() => setDeletingSheetId(null)}
+      />
     </div>
   );
 };
