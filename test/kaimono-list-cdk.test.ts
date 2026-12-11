@@ -74,4 +74,38 @@ describe('KaimonoListCdkStack', () => {
       },
     });
   });
+
+  test('CloudFront が index.html 非キャッシュ・assets/* 最適キャッシュで構成され、デプロイ時にキャッシュ無効化されること', () => {
+    template.hasResourceProperties('AWS::CloudFront::Distribution', {
+      DistributionConfig: {
+        DefaultCacheBehavior: Match.objectLike({
+          CachePolicyId: '4135ea2d-6df8-44a3-9df3-4b5a84be39ad', // Managed-CachingDisabled
+        }),
+        CacheBehaviors: Match.arrayWith([
+          Match.objectLike({
+            PathPattern: 'assets/*',
+            CachePolicyId: '658327ea-f89d-4fab-a63d-7e88639e58f6', // Managed-CachingOptimized
+          }),
+        ]),
+      },
+    });
+
+    // index.html デプロイ: ブラウザキャッシュ無効 + CloudFront 全パス無効化
+    template.hasResourceProperties('Custom::CDKBucketDeployment', {
+      Prune: false,
+      DistributionPaths: ['/*'],
+      SystemMetadata: Match.objectLike({
+        'cache-control': 'no-cache, no-store, must-revalidate',
+      }),
+    });
+
+    // assets/* デプロイ: 長期キャッシュ + 旧アセット保持（prune: false）
+    template.hasResourceProperties('Custom::CDKBucketDeployment', {
+      DestinationBucketKeyPrefix: 'assets',
+      Prune: false,
+      SystemMetadata: Match.objectLike({
+        'cache-control': 'public, max-age=31536000, immutable',
+      }),
+    });
+  });
 });
