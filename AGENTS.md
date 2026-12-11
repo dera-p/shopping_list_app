@@ -29,3 +29,4 @@
 - **設計・ディレクトリ責務・依存ルール**: [architecture](.agents/skills/architecture/SKILL.md)
 - **検証コマンド・テスト・自己レビュー基準**: [testing-and-review](.agents/skills/testing-and-review/SKILL.md)
 - **AWS CDK・GitHub Actions OIDC デプロイ手順**: [aws-cdk-deploy](.agents/skills/aws-cdk-deploy/SKILL.md)
+- **LINE アップデートお知らせ送信手順**: [line-notify](.agents/skills/line-notify/SKILL.md)

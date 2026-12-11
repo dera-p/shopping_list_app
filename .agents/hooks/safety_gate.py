@@ -156,6 +156,10 @@ FORCE_ASK_COMMAND_PATTERNS: list[tuple[re.Pattern[str], str]] = [
         ),
         "クラウド・リポジトリ設定変更または本番デプロイを伴う PR マージは確認が必要です。",
     ),
+    (
+        re.compile(r"\bsend-line-update\.mjs\b(?!.*--dry-run\b)", re.IGNORECASE),
+        "LINE への実メッセージ送信は宛先と文面の確認が必要です（事前検証には --dry-run を使用してください）。",
+    ),
 ]
 
 # --- ALLOW（安全な読み取り・検証コマンド）パターン ---
