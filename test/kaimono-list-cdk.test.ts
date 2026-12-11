@@ -107,5 +107,20 @@ describe('KaimonoListCdkStack', () => {
         'cache-control': 'public, max-age=31536000, immutable',
       }),
     });
+
+    // アセット配置完了後に index.html 更新・CloudFront 無効化が実行される依存順（DependsOn）を検証
+    const deployments = template.findResources('Custom::CDKBucketDeployment');
+    const assetsEntry = Object.entries(deployments).find(
+      ([, resource]) => resource.Properties?.DestinationBucketKeyPrefix === 'assets'
+    );
+    const htmlEntry = Object.entries(deployments).find(
+      ([, resource]) => Array.isArray(resource.Properties?.DistributionPaths)
+    );
+    expect(assetsEntry).toBeDefined();
+    expect(htmlEntry).toBeDefined();
+    const assetsLogicalId = assetsEntry![0];
+    const htmlDependsOn = htmlEntry![1].DependsOn;
+    const dependsOnList = Array.isArray(htmlDependsOn) ? htmlDependsOn : [htmlDependsOn];
+    expect(dependsOnList).toContain(assetsLogicalId);
   });
 });
