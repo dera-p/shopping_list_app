@@ -74,4 +74,53 @@ describe('KaimonoListCdkStack', () => {
       },
     });
   });
+
+  test('CloudFront が index.html 非キャッシュ・assets/* 最適キャッシュで構成され、デプロイ時にキャッシュ無効化されること', () => {
+    template.hasResourceProperties('AWS::CloudFront::Distribution', {
+      DistributionConfig: {
+        DefaultCacheBehavior: Match.objectLike({
+          CachePolicyId: '4135ea2d-6df8-44a3-9df3-4b5a84be39ad', // Managed-CachingDisabled
+        }),
+        CacheBehaviors: Match.arrayWith([
+          Match.objectLike({
+            PathPattern: 'assets/*',
+            CachePolicyId: '658327ea-f89d-4fab-a63d-7e88639e58f6', // Managed-CachingOptimized
+          }),
+        ]),
+      },
+    });
+
+    // index.html デプロイ: ブラウザキャッシュ無効 + CloudFront 全パス無効化
+    template.hasResourceProperties('Custom::CDKBucketDeployment', {
+      Prune: false,
+      DistributionPaths: ['/*'],
+      SystemMetadata: Match.objectLike({
+        'cache-control': 'no-cache, no-store, must-revalidate',
+      }),
+    });
+
+    // assets/* デプロイ: 長期キャッシュ + 旧アセット保持（prune: false）
+    template.hasResourceProperties('Custom::CDKBucketDeployment', {
+      DestinationBucketKeyPrefix: 'assets',
+      Prune: false,
+      SystemMetadata: Match.objectLike({
+        'cache-control': 'public, max-age=31536000, immutable',
+      }),
+    });
+
+    // アセット配置完了後に index.html 更新・CloudFront 無効化が実行される依存順（DependsOn）を検証
+    const deployments = template.findResources('Custom::CDKBucketDeployment');
+    const assetsEntry = Object.entries(deployments).find(
+      ([, resource]) => resource.Properties?.DestinationBucketKeyPrefix === 'assets'
+    );
+    const htmlEntry = Object.entries(deployments).find(
+      ([, resource]) => Array.isArray(resource.Properties?.DistributionPaths)
+    );
+    expect(assetsEntry).toBeDefined();
+    expect(htmlEntry).toBeDefined();
+    const assetsLogicalId = assetsEntry![0];
+    const htmlDependsOn = htmlEntry![1].DependsOn;
+    const dependsOnList = Array.isArray(htmlDependsOn) ? htmlDependsOn : [htmlDependsOn];
+    expect(dependsOnList).toContain(assetsLogicalId);
+  });
 });

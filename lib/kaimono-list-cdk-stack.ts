@@ -30,13 +30,25 @@ export class KaimonoListCdkStack extends cdk.Stack {
     websiteBucket.grantRead(cloudfrontOAI); // OAIにS3バケットの読み取り権限を付与
 
     // 3. CloudFrontディストリビューションを作成
+    const websiteOrigin = new origins.S3Origin(websiteBucket, {
+      originAccessIdentity: cloudfrontOAI, // OAIを使ってS3にアクセス
+    });
+
     const distribution = new cloudfront.Distribution(this, 'CloudFrontDistribution', {
       defaultRootObject: 'index.html', // ルートパスにアクセスしたときに表示されるファイル
       defaultBehavior: {
-        origin: new origins.S3Origin(websiteBucket, {
-          originAccessIdentity: cloudfrontOAI, // OAIを使ってS3にアクセス
-        }),
+        origin: websiteOrigin,
         viewerProtocolPolicy: cloudfront.ViewerProtocolPolicy.REDIRECT_TO_HTTPS, // HTTPアクセスをHTTPSにリダイレクト
+        // index.html 等は常に最新を配信するためエッジキャッシュを無効化
+        cachePolicy: cloudfront.CachePolicy.CACHING_DISABLED,
+      },
+      additionalBehaviors: {
+        // ハッシュ付き静的アセット（JS/CSS）は CloudFront で最適キャッシュ
+        'assets/*': {
+          origin: websiteOrigin,
+          viewerProtocolPolicy: cloudfront.ViewerProtocolPolicy.REDIRECT_TO_HTTPS,
+          cachePolicy: cloudfront.CachePolicy.CACHING_OPTIMIZED,
+        },
       },
       errorResponses: [
         {
@@ -52,18 +64,47 @@ export class KaimonoListCdkStack extends cdk.Stack {
       ]
     });
 
-    // 4. フロントエンドファイルをS3バケットにデプロイ
-    new s3Deployment.BucketDeployment(this, 'DeployWebsite', {
-      sources: [s3Deployment.Source.asset('./frontend/dist')], // './frontend' から './frontend/dist' に変更
+    // 4a. ハッシュ付き静的アセット (assets/*) を長期キャッシュでデプロイ（旧アセット参照を壊さないよう prune: false）
+    const deployAssets = new s3Deployment.BucketDeployment(this, 'DeployWebsiteAssets', {
+      sources: [s3Deployment.Source.asset('./frontend/dist/assets')],
       destinationBucket: websiteBucket,
-      distribution: distribution, // CloudFrontキャッシュを無効化
-      distributionPaths: ['/*'], // 全パスのキャッシュを無効化
+      destinationKeyPrefix: 'assets',
+      prune: false,
+      cacheControl: [
+        s3Deployment.CacheControl.setPublic(),
+        s3Deployment.CacheControl.maxAge(cdk.Duration.days(365)),
+        s3Deployment.CacheControl.immutable(),
+      ],
     });
 
-    // 5. CloudFrontのURLをCDKの出力として表示
+    // 4b. index.html 等をブラウザキャッシュ無効設定でデプロイし、完了後に CloudFront キャッシュを自動無効化
+    const deployWebsite = new s3Deployment.BucketDeployment(this, 'DeployWebsite', {
+      sources: [
+        s3Deployment.Source.asset('./frontend/dist', {
+          exclude: ['assets', 'assets/**'],
+        }),
+      ],
+      destinationBucket: websiteBucket,
+      prune: false,
+      cacheControl: [
+        s3Deployment.CacheControl.noCache(),
+        s3Deployment.CacheControl.noStore(),
+        s3Deployment.CacheControl.mustRevalidate(),
+      ],
+      distribution: distribution, // デプロイ時に CloudFront キャッシュを自動削除
+      distributionPaths: ['/*'], // 全パスのキャッシュを無効化
+    });
+    // 新しい JS/CSS アセットを先に配置してから index.html 更新と CloudFront 無効化を実行
+    deployWebsite.node.addDependency(deployAssets);
+
+    // 5. CloudFrontのURLとディストリビューションIDをCDKの出力として表示
     new cdk.CfnOutput(this, 'CloudFrontUrl', {
       value: distribution.distributionDomainName,
       description: 'The CloudFront distribution URL',
+    });
+    new cdk.CfnOutput(this, 'CloudFrontDistributionId', {
+      value: distribution.distributionId,
+      description: 'The CloudFront distribution ID',
     });
 
     // 6. DynamoDBテーブルを作成
