@@ -2,7 +2,6 @@ import React, { useCallback, useEffect, useMemo, useRef, useState } from 'react'
 import ShoppingList from './ShoppingList';
 import AddItemForm from './AddItemForm';
 import SheetTabs from './SheetTabs';
-import ConfirmDialog from './ConfirmDialog';
 import { Item, Sheet } from './types';
 import {
   DEFAULT_SHEET_ID,
@@ -51,7 +50,6 @@ const App: React.FC = () => {
   const [lineUserId, setLineUserId] = useState<string>('');
   const [liffError, setLiffError] = useState<string>('');
   const [swipeOffsetX, setSwipeOffsetX] = useState<number>(0);
-  const [pendingDeleteItem, setPendingDeleteItem] = useState<{ sheetId: string; item: Item } | null>(null);
 
   const touchStartRef = useRef<{ x: number; y: number } | null>(null);
   const sheetsRequestSeqRef = useRef<number>(0);
@@ -269,21 +267,8 @@ const App: React.FC = () => {
     }
   };
 
-  const requestDeleteItem = (itemId: string) => {
-    const targetItem = activeItems.find((item) => item.itemId === itemId);
-    if (!targetItem) return;
-    setPendingDeleteItem({ sheetId: activeSheetId, item: targetItem });
-  };
-
-  const confirmDeleteItem = () => {
-    if (!pendingDeleteItem) return;
-    const { sheetId, item } = pendingDeleteItem;
-    setPendingDeleteItem(null);
-    void deleteItem(item.itemId, sheetId);
-  };
-
-  const deleteItem = async (itemId: string, sheetIdOverride?: string) => {
-    const targetSheetId = sheetIdOverride ?? activeSheetId;
+  const deleteItem = async (itemId: string) => {
+    const targetSheetId = activeSheetId;
     const mutationKey = `${targetSheetId}:${itemId}`;
     itemMutationSeqRef.current[mutationKey] = (itemMutationSeqRef.current[mutationKey] ?? 0) + 1;
 
@@ -548,7 +533,7 @@ const App: React.FC = () => {
                 <ShoppingList
                   items={activeItems}
                   onToggleDone={toggleDone}
-                  onDeleteItem={requestDeleteItem}
+                  onDeleteItem={deleteItem}
                 />
               )}
             </div>
@@ -574,20 +559,6 @@ const App: React.FC = () => {
           )}
         </div>
       </div>
-
-      {/* アイテム削除確認モーダルダイアログ */}
-      <ConfirmDialog
-        isOpen={pendingDeleteItem !== null}
-        title="アイテムを削除しますか？"
-        message={
-          pendingDeleteItem
-            ? `「${pendingDeleteItem.item.text}」をリストから削除します。`
-            : ''
-        }
-        confirmLabel="削除する"
-        onConfirm={confirmDeleteItem}
-        onCancel={() => setPendingDeleteItem(null)}
-      />
     </div>
   );
 };
