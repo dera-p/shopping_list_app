@@ -14,7 +14,9 @@ export const RATE_LIMIT_DAILY_MAX = 10;
 const DEFAULT_GITHUB_REPO = 'dera-p/shopping_list_app';
 const DEFAULT_SSM_GITHUB_TOKEN_PARAM = '/kaimono-list/github-issue-token';
 const DEFAULT_SSM_ALLOWED_USERS_PARAM = '/kaimono-list/allowed-feedback-user-ids';
+const LINE_PROFILE_API_URL = 'https://api.line.me/v2/profile';
 const SSM_CACHE_TTL_MS = 60 * 1000;
+const LINE_API_TIMEOUT_MS = 5000;
 const GITHUB_API_TIMEOUT_MS = 8000;
 
 const CATEGORY_META: Record<FeedbackCategory, { labelJa: string; githubLabel: string }> = {
@@ -335,6 +337,83 @@ export function buildGitHubIssuePayload(
 }
 
 /**
+ * Authorization ヘッダーから Bearer トークンを大文字小文字区別せず抽出する
+ */
+export function extractBearerToken(
+  headers?: Record<string, string | undefined> | null
+): string | null {
+  if (!headers) return null;
+  const entry = Object.entries(headers).find(([key]) => key.toLowerCase() === 'authorization');
+  const raw = entry?.[1]?.trim();
+  if (!raw) return null;
+  const match = /^Bearer\s+(\S+)$/i.exec(raw);
+  return match ? match[1] : null;
+}
+
+type LineVerifyResult =
+  | { ok: true; userId: string }
+  | { ok: false; statusCode: 401 | 502; message: string };
+
+/**
+ * LIFF アクセストークンを LINE 公式 Profile API でサーバー側検証し、改ざん不可能な userId を取得する
+ */
+async function verifyLineAccessToken(
+  accessToken: string,
+  fetchFn: typeof fetch
+): Promise<LineVerifyResult> {
+  const controller = new AbortController();
+  const timeoutId = setTimeout(() => controller.abort(), LINE_API_TIMEOUT_MS);
+  try {
+    const response = await fetchFn(LINE_PROFILE_API_URL, {
+      method: 'GET',
+      headers: {
+        Authorization: `Bearer ${accessToken}`,
+        Accept: 'application/json',
+      },
+      signal: controller.signal,
+    });
+
+    if (response.status === 401 || response.status === 403) {
+      return {
+        ok: false,
+        statusCode: 401,
+        message: 'LINE ログイン状態を確認できませんでした。LINE アプリから開き直してお試しください。',
+      };
+    }
+
+    if (!response.ok) {
+      console.error(`LINE Profile API failed with status ${response.status}`);
+      return {
+        ok: false,
+        statusCode: 502,
+        message: 'LINE 認証の確認に失敗しました。時間をおいて再度お試しください。',
+      };
+    }
+
+    const data = (await response.json()) as { userId?: unknown };
+    const userId = typeof data?.userId === 'string' ? data.userId.trim() : '';
+    if (!userId) {
+      return {
+        ok: false,
+        statusCode: 401,
+        message: 'LINE ログイン状態を確認できませんでした。LINE アプリから開き直してお試しください。',
+      };
+    }
+
+    return { ok: true, userId };
+  } catch (err) {
+    console.error('LINE Profile API request threw an error:', (err as Error)?.name || 'Unknown');
+    return {
+      ok: false,
+      statusCode: 502,
+      message: 'LINE 認証の確認に失敗しました。時間をおいて再度お試しください。',
+    };
+  } finally {
+    clearTimeout(timeoutId);
+  }
+}
+
+/**
  * POST /feedback のメインハンドラ
  */
 export async function handleFeedbackRequest(
@@ -354,7 +433,7 @@ export async function handleFeedbackRequest(
     process.env.SSM_ALLOWED_USERS_PARAM ??
     DEFAULT_SSM_ALLOWED_USERS_PARAM;
 
-  // 1. 入力値の事前検証（不正入力で SSM / DynamoDB を消費しない）
+  // 1. 入力値の事前検証（不正入力で SSM / 外部 API / DynamoDB を消費しない）
   const validated = validateFeedbackPayload(event.body);
   if (!validated.ok) {
     return {
@@ -364,7 +443,19 @@ export async function handleFeedbackRequest(
     };
   }
 
-  // 2. SSM から許可ユーザー一覧と GitHub トークンを取得
+  // 2. Bearer トークンの存在確認（未認証アクセスを最速で拒否）
+  const accessToken = extractBearerToken(event.headers);
+  if (!accessToken) {
+    return {
+      statusCode: 401,
+      headers: CORS_HEADERS,
+      body: JSON.stringify({
+        message: 'LINE ログイン状態を確認できませんでした。LINE アプリから開き直してお試しください。',
+      }),
+    };
+  }
+
+  // 3. SSM から許可ユーザー一覧と GitHub トークンを取得
   const [allowedUsersRaw, githubToken] = await Promise.all([
     getSsmParameterValue(ssmClient, allowedUsersParamName, nowMs),
     getSsmParameterValue(ssmClient, githubTokenParamName, nowMs),
@@ -381,13 +472,20 @@ export async function handleFeedbackRequest(
     };
   }
 
-  // 3. 家族限定認証（X-Line-User-Id を大文字小文字区別せず取得して許可リストと照合）
-  const lineUserIdEntry = Object.entries(event.headers || {}).find(
-    ([key]) => key.toLowerCase() === 'x-line-user-id'
-  );
-  const lineUserId = (lineUserIdEntry?.[1] || '').trim();
+  // 4. LIFF アクセストークンを LINE 公式 API でサーバー側検証し、検証済み userId を取得
+  const verified = await verifyLineAccessToken(accessToken, fetchFn);
+  if (!verified.ok) {
+    return {
+      statusCode: verified.statusCode,
+      headers: CORS_HEADERS,
+      body: JSON.stringify({ message: verified.message }),
+    };
+  }
+
+  // 5. 家族限定認可（検証済み userId のみを許可リストと照合）
+  const lineUserId = verified.userId;
   const allowedUsers = parseAllowedUserIds(allowedUsersRaw);
-  if (!lineUserId || !allowedUsers.has(lineUserId)) {
+  if (!allowedUsers.has(lineUserId)) {
     return {
       statusCode: 403,
       headers: CORS_HEADERS,
@@ -397,7 +495,7 @@ export async function handleFeedbackRequest(
     };
   }
 
-  // 4. レート制限チェック（60秒クールダウン + 1日10件上限）
+  // 6. レート制限チェック（60秒クールダウン + 1日10件上限）
   const { dayKey, display: jstDisplay } = formatJstDate(nowMs);
   const userKey = hashUserIdForRateLimit(lineUserId);
   const allowedByRateLimit = await consumeRateLimit(

@@ -86,6 +86,9 @@ export function resolveFeedbackErrorMessage(status: number, serverMessage?: stri
   if (serverMessage && serverMessage.trim()) {
     return serverMessage.trim();
   }
+  if (status === 401) {
+    return 'LINE ログイン状態を確認できませんでした。LINE アプリから開き直してお試しください。';
+  }
   if (status === 403) {
     return '登録済みの家族アカウント（LINE内ブラウザ）からのみ送信できます。';
   }

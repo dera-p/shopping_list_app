@@ -10,6 +10,7 @@ import {
   MAX_FEEDBACK_DESCRIPTION_LENGTH,
   MAX_FEEDBACK_TITLE_LENGTH,
   buildGitHubIssuePayload,
+  extractBearerToken,
   handleFeedbackRequest,
   hashUserIdForRateLimit,
   parseAllowedUserIds,
@@ -35,6 +36,13 @@ function createFeedbackEvent(
 }
 
 describe('feedback バリデーション・ユーティリティ', () => {
+  test('extractBearerToken が大文字小文字を区別せず Bearer トークンを抽出できること', () => {
+    expect(extractBearerToken({ Authorization: 'Bearer token-123' })).toBe('token-123');
+    expect(extractBearerToken({ authorization: 'bearer token-abc' })).toBe('token-abc');
+    expect(extractBearerToken({ Authorization: 'Basic abc' })).toBeNull();
+    expect(extractBearerToken({})).toBeNull();
+  });
+
   test('parseAllowedUserIds がプレーン形式と 名前:ID 形式の両方を解釈できること', () => {
     const ids = parseAllowedUserIds(
       '自分:U11111111111111111111111111111111, U22222222222222222222222222222222 , '
@@ -109,6 +117,7 @@ describe('feedback バリデーション・ユーティリティ', () => {
         description: 'よく買うものを候補表示してほしい',
       },
     });
+    expect(resolveFeedbackErrorMessage(401)).toContain('LINE ログイン状態');
     expect(resolveFeedbackErrorMessage(403)).toContain('家族アカウント');
     expect(resolveFeedbackErrorMessage(429)).toContain('送信間隔');
     expect(resolveFeedbackErrorMessage(500, 'サーバー固有メッセージ')).toBe(
@@ -117,8 +126,10 @@ describe('feedback バリデーション・ユーティリティ', () => {
   });
 });
 
-describe('handleFeedbackRequest（認証・レート制限・GitHub 連携）', () => {
+describe('handleFeedbackRequest（LIFF トークン検証・認可・レート制限・GitHub 連携）', () => {
   const ALLOWED_ID = 'Uaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa';
+  const OTHER_ID = 'Ubbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbb';
+  const VALID_TOKEN = 'liff-access-token-valid';
   const FIXED_NOW = Date.parse('2026-12-12T01:00:00.000Z'); // 2026-12-12 10:00 JST
 
   beforeEach(() => {
@@ -144,11 +155,43 @@ describe('handleFeedbackRequest（認証・レート制限・GitHub 連携）', 
     };
   }
 
+  test('Bearer トークン未提示の場合は X-Line-User-Id を偽装しても 401 で即拒否すること', async () => {
+    const docSend = jest.fn();
+    const fetchFn = jest.fn();
+    const ssmClient = createMockSsm({
+      '/kaimono-list/allowed-feedback-user-ids': `自分:${ALLOWED_ID}`,
+      '/kaimono-list/github-issue-token': 'github_pat_dummy',
+    });
+
+    const res = await handleFeedbackRequest(
+      createFeedbackEvent(
+        { category: 'feature', description: 'なりすまし投稿' },
+        { 'X-Line-User-Id': ALLOWED_ID }
+      ),
+      {
+        docClient: { send: docSend } as unknown as DynamoDBDocumentClient,
+        tableName: 'KaimonoList',
+        ssmClient: ssmClient as never,
+        fetchFn: fetchFn as never,
+        nowFn: () => FIXED_NOW,
+      }
+    );
+
+    expect(res.statusCode).toBe(401);
+    expect(ssmClient.send).not.toHaveBeenCalled();
+    expect(docSend).not.toHaveBeenCalled();
+    expect(fetchFn).not.toHaveBeenCalled();
+  });
+
   test('SSM パラメータ未設定時は 503 を返すこと', async () => {
     const docSend = jest.fn();
     const fetchFn = jest.fn();
+    const consoleSpy = jest.spyOn(console, 'error').mockImplementation(() => {});
     const res = await handleFeedbackRequest(
-      createFeedbackEvent({ category: 'feature', description: '新機能案' }, { 'X-Line-User-Id': ALLOWED_ID }),
+      createFeedbackEvent(
+        { category: 'feature', description: '新機能案' },
+        { Authorization: `Bearer ${VALID_TOKEN}` }
+      ),
       {
         docClient: { send: docSend } as unknown as DynamoDBDocumentClient,
         tableName: 'KaimonoList',
@@ -161,11 +204,15 @@ describe('handleFeedbackRequest（認証・レート制限・GitHub 連携）', 
     expect(res.statusCode).toBe(503);
     expect(docSend).not.toHaveBeenCalled();
     expect(fetchFn).not.toHaveBeenCalled();
+    expect(consoleSpy).toHaveBeenCalled();
   });
 
-  test('未許可または未ログインのユーザーは 403 を返し DynamoDB/GitHub を呼ばないこと', async () => {
+  test('LINE Profile API でトークンが無効（401）と判定された場合は 401 を返すこと', async () => {
     const docSend = jest.fn();
-    const fetchFn = jest.fn();
+    const fetchFn = jest.fn().mockResolvedValueOnce({
+      ok: false,
+      status: 401,
+    });
     const ssmClient = createMockSsm({
       '/kaimono-list/allowed-feedback-user-ids': `自分:${ALLOWED_ID}`,
       '/kaimono-list/github-issue-token': 'github_pat_dummy',
@@ -173,8 +220,43 @@ describe('handleFeedbackRequest（認証・レート制限・GitHub 連携）', 
 
     const res = await handleFeedbackRequest(
       createFeedbackEvent(
-        { category: 'feature', description: '勝手な投稿' },
-        { 'X-Line-User-Id': 'Ubbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbb' }
+        { category: 'feature', description: '期限切れトークン' },
+        { Authorization: 'Bearer expired-token' }
+      ),
+      {
+        docClient: { send: docSend } as unknown as DynamoDBDocumentClient,
+        tableName: 'KaimonoList',
+        ssmClient: ssmClient as never,
+        fetchFn: fetchFn as never,
+        nowFn: () => FIXED_NOW,
+      }
+    );
+
+    expect(res.statusCode).toBe(401);
+    expect(fetchFn).toHaveBeenCalledTimes(1);
+    expect(fetchFn.mock.calls[0][0]).toBe('https://api.line.me/v2/profile');
+    expect(docSend).not.toHaveBeenCalled();
+  });
+
+  test('検証済み LINE userId が許可リストにない場合は X-Line-User-Id を偽装しても 403 を返すこと', async () => {
+    const docSend = jest.fn();
+    const fetchFn = jest.fn().mockResolvedValueOnce({
+      ok: true,
+      status: 200,
+      json: async () => ({ userId: OTHER_ID }),
+    });
+    const ssmClient = createMockSsm({
+      '/kaimono-list/allowed-feedback-user-ids': `自分:${ALLOWED_ID}`,
+      '/kaimono-list/github-issue-token': 'github_pat_dummy',
+    });
+
+    const res = await handleFeedbackRequest(
+      createFeedbackEvent(
+        { category: 'feature', description: '未登録ユーザーからの投稿' },
+        {
+          Authorization: `Bearer ${VALID_TOKEN}`,
+          'X-Line-User-Id': ALLOWED_ID,
+        }
       ),
       {
         docClient: { send: docSend } as unknown as DynamoDBDocumentClient,
@@ -186,17 +268,24 @@ describe('handleFeedbackRequest（認証・レート制限・GitHub 連携）', 
     );
 
     expect(res.statusCode).toBe(403);
+    expect(fetchFn).toHaveBeenCalledTimes(1);
     expect(docSend).not.toHaveBeenCalled();
-    expect(fetchFn).not.toHaveBeenCalled();
   });
 
-  test('許可済みユーザーからの正常投稿でハッシュ化キーにレート制限記録し GitHub Issue を作成すること', async () => {
+  test('検証済み許可ユーザーからの正常投稿でハッシュ化キーにレート制限記録し GitHub Issue を作成すること', async () => {
     const docSend = jest.fn().mockResolvedValue({});
-    const fetchFn = jest.fn().mockResolvedValue({
-      ok: true,
-      status: 201,
-      json: async () => ({ number: 99 }),
-    });
+    const fetchFn = jest
+      .fn()
+      .mockResolvedValueOnce({
+        ok: true,
+        status: 200,
+        json: async () => ({ userId: ALLOWED_ID }),
+      })
+      .mockResolvedValueOnce({
+        ok: true,
+        status: 201,
+        json: async () => ({ number: 99 }),
+      });
     const ssmClient = createMockSsm({
       '/kaimono-list/allowed-feedback-user-ids': `自分:${ALLOWED_ID}`,
       '/kaimono-list/github-issue-token': 'github_pat_dummy',
@@ -205,7 +294,7 @@ describe('handleFeedbackRequest（認証・レート制限・GitHub 連携）', 
     const res = await handleFeedbackRequest(
       createFeedbackEvent(
         { category: 'feature', title: '並び替え機能', description: 'カテゴリ別に並び替えたい' },
-        { 'x-line-user-id': ALLOWED_ID }
+        { authorization: `Bearer ${VALID_TOKEN}` }
       ),
       {
         docClient: { send: docSend } as unknown as DynamoDBDocumentClient,
@@ -227,9 +316,10 @@ describe('handleFeedbackRequest（認証・レート制限・GitHub 連携）', 
       itemId: hashUserIdForRateLimit(ALLOWED_ID),
     });
 
-    // GitHub API リクエスト本文に生 LINE ID が含まれていないことを検証
-    expect(fetchFn).toHaveBeenCalledTimes(1);
-    const [url, init] = fetchFn.mock.calls[0];
+    // 1回目: LINE Profile API、2回目: GitHub Issues API（本文に LINE ID を含めない）
+    expect(fetchFn).toHaveBeenCalledTimes(2);
+    expect(fetchFn.mock.calls[0][0]).toBe('https://api.line.me/v2/profile');
+    const [url, init] = fetchFn.mock.calls[1];
     expect(url).toBe('https://api.github.com/repos/dera-p/shopping_list_app/issues');
     expect(init.body).not.toContain(ALLOWED_ID);
     expect(JSON.parse(init.body)).toMatchObject({
@@ -242,7 +332,11 @@ describe('handleFeedbackRequest（認証・レート制限・GitHub 連携）', 
     const condErr = new Error('Conditional check failed');
     condErr.name = 'ConditionalCheckFailedException';
     const docSend = jest.fn().mockRejectedValue(condErr);
-    const fetchFn = jest.fn();
+    const fetchFn = jest.fn().mockResolvedValueOnce({
+      ok: true,
+      status: 200,
+      json: async () => ({ userId: ALLOWED_ID }),
+    });
     const ssmClient = createMockSsm({
       '/kaimono-list/allowed-feedback-user-ids': ALLOWED_ID,
       '/kaimono-list/github-issue-token': 'github_pat_dummy',
@@ -251,7 +345,7 @@ describe('handleFeedbackRequest（認証・レート制限・GitHub 連携）', 
     const res = await handleFeedbackRequest(
       createFeedbackEvent(
         { category: 'feature', description: '連続投稿テスト' },
-        { 'X-Line-User-Id': ALLOWED_ID }
+        { Authorization: `Bearer ${VALID_TOKEN}` }
       ),
       {
         docClient: { send: docSend } as unknown as DynamoDBDocumentClient,
@@ -264,15 +358,22 @@ describe('handleFeedbackRequest（認証・レート制限・GitHub 連携）', 
 
     expect(res.statusCode).toBe(429);
     expect(docSend).toHaveBeenCalledTimes(2);
-    expect(fetchFn).not.toHaveBeenCalled();
+    expect(fetchFn).toHaveBeenCalledTimes(1); // LINE Profile API のみ、GitHub API は未呼び出し
   });
 
   test('GitHub API エラー時は 502 を返し日次カウントのロールバックを試みること', async () => {
     const docSend = jest.fn().mockResolvedValue({});
-    const fetchFn = jest.fn().mockResolvedValue({
-      ok: false,
-      status: 500,
-    });
+    const fetchFn = jest
+      .fn()
+      .mockResolvedValueOnce({
+        ok: true,
+        status: 200,
+        json: async () => ({ userId: ALLOWED_ID }),
+      })
+      .mockResolvedValueOnce({
+        ok: false,
+        status: 500,
+      });
     const ssmClient = createMockSsm({
       '/kaimono-list/allowed-feedback-user-ids': ALLOWED_ID,
       '/kaimono-list/github-issue-token': 'github_pat_dummy',
@@ -282,7 +383,7 @@ describe('handleFeedbackRequest（認証・レート制限・GitHub 連携）', 
     const res = await handleFeedbackRequest(
       createFeedbackEvent(
         { category: 'bug', description: 'エラー発生テスト' },
-        { 'X-Line-User-Id': ALLOWED_ID }
+        { Authorization: `Bearer ${VALID_TOKEN}` }
       ),
       {
         docClient: { send: docSend } as unknown as DynamoDBDocumentClient,
@@ -300,8 +401,12 @@ describe('handleFeedbackRequest（認証・レート制限・GitHub 連携）', 
   });
 });
 
-describe('lambda handler /feedback ルーティングと内部予約キー保護', () => {
-  test('OPTIONS /feedback は CORS ヘッダー付きで 200 を返すこと', async () => {
+describe('lambda handler /feedback ルーティング・CORS・ログマスキング・予約キー保護', () => {
+  afterEach(() => {
+    jest.restoreAllMocks();
+  });
+
+  test('OPTIONS /feedback は Authorization を含む CORS ヘッダー付きで 200 を返すこと', async () => {
     const res = await handler({
       path: '/feedback',
       httpMethod: 'OPTIONS',
@@ -310,6 +415,20 @@ describe('lambda handler /feedback ルーティングと内部予約キー保護
 
     expect(res.statusCode).toBe(200);
     expect(res.headers?.['Access-Control-Allow-Headers']).toContain('X-Line-User-Id');
+    expect(res.headers?.['Access-Control-Allow-Headers']).toContain('Authorization');
+  });
+
+  test('Authorization ヘッダーが CloudWatch ログ出力時に [REDACTED] へマスクされること', async () => {
+    const logSpy = jest.spyOn(console, 'log').mockImplementation(() => {});
+    await handler({
+      path: '/feedback',
+      httpMethod: 'GET',
+      headers: { Authorization: 'Bearer super-secret-liff-token' },
+    } as unknown as APIGatewayProxyEvent);
+
+    const loggedText = logSpy.mock.calls.map((args) => args.join(' ')).join('\n');
+    expect(loggedText).not.toContain('super-secret-liff-token');
+    expect(loggedText).toContain('[REDACTED]');
   });
 
   test('GET /feedback は 405 を返すこと', async () => {
