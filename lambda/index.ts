@@ -10,9 +10,27 @@ const docClient = DynamoDBDocumentClient.from(client);
 // DynamoDBテーブル名 (環境変数で渡される想定)
 const TABLE_NAME = process.env.TABLE_NAME || 'KaimonoList';
 
+/**
+ * CloudWatch Logs に Authorization トークン等の機密ヘッダーが出力されないようマスクする
+ */
+function redactSensitiveHeaders(
+    headers?: Record<string, string | undefined> | null
+): Record<string, string | undefined> {
+    if (!headers) return {};
+    const sanitized: Record<string, string | undefined> = {};
+    for (const [key, value] of Object.entries(headers)) {
+        sanitized[key] = key.toLowerCase() === 'authorization' ? '[REDACTED]' : value;
+    }
+    return sanitized;
+}
+
 export const handler = async (event: APIGatewayProxyEvent): Promise<APIGatewayProxyResult> => {
-    console.log("Received event:", JSON.stringify(event, null, 2));
-    console.log("Headers:", JSON.stringify(event.headers, null, 2));
+    const sanitizedHeaders = redactSensitiveHeaders(event.headers);
+    console.log("Received request:", JSON.stringify({
+        path: event.path,
+        httpMethod: event.httpMethod,
+        headers: sanitizedHeaders,
+    }));
 
     // Log LINE User ID if present
     const lineUserId = event.headers?.['X-Line-User-Id'] || event.headers?.['x-line-user-id'];
@@ -35,7 +53,7 @@ export const handler = async (event: APIGatewayProxyEvent): Promise<APIGatewayPr
                 statusCode: 200,
                 headers: {
                     'Access-Control-Allow-Origin': '*',
-                    'Access-Control-Allow-Headers': 'Content-Type,X-Line-User-Id',
+                    'Access-Control-Allow-Headers': 'Content-Type,X-Line-User-Id,Authorization',
                     'Access-Control-Allow-Methods': 'GET,POST,PUT,DELETE,OPTIONS'
                 },
                 body: ''

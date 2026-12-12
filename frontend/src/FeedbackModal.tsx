@@ -1,4 +1,4 @@
-import React, { useEffect, useState } from 'react';
+import React, { useEffect, useRef, useState } from 'react';
 import { createPortal } from 'react-dom';
 import {
   FEEDBACK_CATEGORIES,
@@ -17,6 +17,15 @@ interface FeedbackModalProps {
   onClose: () => void;
 }
 
+const FOCUSABLE_SELECTOR =
+  'a[href], button:not([disabled]), textarea:not([disabled]), input:not([disabled]), select:not([disabled]), [tabindex]:not([tabindex="-1"])';
+
+function getFocusableElements(container: HTMLElement): HTMLElement[] {
+  return Array.from(container.querySelectorAll<HTMLElement>(FOCUSABLE_SELECTOR)).filter(
+    (el) => el.getAttribute('aria-hidden') !== 'true'
+  );
+}
+
 const FeedbackModal: React.FC<FeedbackModalProps> = ({
   isOpen,
   isLineLoggedIn,
@@ -29,20 +38,77 @@ const FeedbackModal: React.FC<FeedbackModalProps> = ({
   const [isSubmitting, setIsSubmitting] = useState<boolean>(false);
   const [errorMessage, setErrorMessage] = useState<string>('');
   const [submittedResult, setSubmittedResult] = useState<FeedbackSubmitResult | null>(null);
+  const dialogRef = useRef<HTMLDivElement | null>(null);
+  const previousFocusRef = useRef<HTMLElement | null>(null);
 
-  // モーダルを開き直すたびに前回結果とエラーをクリア
+  // モーダル開閉時の状態リセット・フォーカス移動・閉鎖時のフォーカス復元
   useEffect(() => {
     if (!isOpen) return;
     setErrorMessage('');
     setSubmittedResult(null);
+
+    previousFocusRef.current =
+      document.activeElement instanceof HTMLElement ? document.activeElement : null;
+
+    const focusTimer = window.requestAnimationFrame(() => {
+      const dialog = dialogRef.current;
+      if (!dialog) return;
+      const focusables = getFocusableElements(dialog);
+      (focusables[0] ?? dialog).focus();
+    });
+
+    return () => {
+      window.cancelAnimationFrame(focusTimer);
+      const prev = previousFocusRef.current;
+      previousFocusRef.current = null;
+      if (prev && prev.isConnected) {
+        prev.focus();
+      }
+    };
   }, [isOpen]);
 
-  // Esc キーでモーダルを閉じる（送信中は誤閉鎖防止）
+  // 送信完了画面へ切り替わった際にフォーカスが失われないようダイアログ内へ移動
+  useEffect(() => {
+    if (!isOpen || !submittedResult) return;
+    const dialog = dialogRef.current;
+    if (!dialog) return;
+    const focusables = getFocusableElements(dialog);
+    (focusables[focusables.length - 1] ?? dialog).focus();
+  }, [isOpen, submittedResult]);
+
+  // Esc キー閉鎖と Tab キーのダイアログ内フォーカストラップ
   useEffect(() => {
     if (!isOpen) return;
     const handleKeyDown = (e: KeyboardEvent) => {
       if (e.key === 'Escape' && !isSubmitting) {
         onClose();
+        return;
+      }
+
+      if (e.key !== 'Tab') return;
+      const dialog = dialogRef.current;
+      if (!dialog) return;
+
+      const focusables = getFocusableElements(dialog);
+      if (focusables.length === 0) {
+        e.preventDefault();
+        dialog.focus();
+        return;
+      }
+
+      const first = focusables[0];
+      const last = focusables[focusables.length - 1];
+      const active = document.activeElement as HTMLElement | null;
+
+      if (!active || !dialog.contains(active)) {
+        e.preventDefault();
+        (e.shiftKey ? last : first).focus();
+      } else if (e.shiftKey && active === first) {
+        e.preventDefault();
+        last.focus();
+      } else if (!e.shiftKey && active === last) {
+        e.preventDefault();
+        first.focus();
       }
     };
     window.addEventListener('keydown', handleKeyDown);
@@ -102,11 +168,13 @@ const FeedbackModal: React.FC<FeedbackModalProps> = ({
       role="presentation"
     >
       <div
+        ref={dialogRef}
+        tabIndex={-1}
         role="dialog"
         aria-modal="true"
         aria-labelledby="feedback-modal-title"
         onClick={(e) => e.stopPropagation()}
-        className="w-full max-w-md bg-white rounded-2xl shadow-2xl border border-slate-100 p-6 space-y-4 max-h-[90vh] overflow-y-auto"
+        className="w-full max-w-md bg-white rounded-2xl shadow-2xl border border-slate-100 p-6 space-y-4 max-h-[90vh] overflow-y-auto focus:outline-none"
       >
         <div className="flex items-center justify-between gap-2">
           <h2 id="feedback-modal-title" className="text-lg font-bold text-slate-900">
@@ -160,6 +228,7 @@ const FeedbackModal: React.FC<FeedbackModalProps> = ({
                     <button
                       key={opt.value}
                       type="button"
+                      aria-pressed={selected}
                       onClick={() => setCategory(opt.value)}
                       disabled={isSubmitting}
                       className={`py-2 px-2 text-xs font-semibold rounded-xl border transition-colors cursor-pointer ${

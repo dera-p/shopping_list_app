@@ -497,13 +497,28 @@ const App: React.FC = () => {
     setSwipeOffsetX(0);
   };
 
-  // アプリ内改善提案をバックエンドへ送信し、GitHub Issue を自動作成
+  // アプリ内改善提案をバックエンドへ送信し、GitHub Issue を自動作成（LIFF アクセストークンでサーバー側検証）
   const submitFeedback = async (
     payload: FeedbackSubmitPayload
   ): Promise<FeedbackSubmitResult> => {
+    let accessToken: string | null = null;
+    try {
+      if (liff.isLoggedIn()) {
+        accessToken = liff.getAccessToken();
+      }
+    } catch {
+      // LIFF 未初期化（通常ブラウザ等）の場合はトークンなしで送信し、サーバーから 401 を返す
+      accessToken = null;
+    }
+
+    const headers: Record<string, string> = {
+      'Content-Type': 'application/json',
+      ...(accessToken ? { Authorization: `Bearer ${accessToken}` } : {}),
+    };
+
     const response = await fetch(`${apiUrl}/feedback`, {
       method: 'POST',
-      headers: buildHeaders(true),
+      headers,
       body: JSON.stringify(payload),
     });
 
