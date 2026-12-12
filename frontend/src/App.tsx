@@ -2,7 +2,13 @@ import React, { useCallback, useEffect, useMemo, useRef, useState } from 'react'
 import ShoppingList from './ShoppingList';
 import AddItemForm from './AddItemForm';
 import SheetTabs from './SheetTabs';
+import FeedbackModal from './FeedbackModal';
 import { Item, Sheet } from './types';
+import {
+  FeedbackSubmitPayload,
+  FeedbackSubmitResult,
+  resolveFeedbackErrorMessage,
+} from './utils/feedback';
 import {
   DEFAULT_SHEET_ID,
   DEFAULT_SHEET_NAME,
@@ -50,6 +56,7 @@ const App: React.FC = () => {
   const [lineUserId, setLineUserId] = useState<string>('');
   const [liffError, setLiffError] = useState<string>('');
   const [swipeOffsetX, setSwipeOffsetX] = useState<number>(0);
+  const [isFeedbackOpen, setIsFeedbackOpen] = useState<boolean>(false);
 
   const touchStartRef = useRef<{ x: number; y: number } | null>(null);
   const sheetsRequestSeqRef = useRef<number>(0);
@@ -490,13 +497,52 @@ const App: React.FC = () => {
     setSwipeOffsetX(0);
   };
 
+  // アプリ内改善提案をバックエンドへ送信し、GitHub Issue を自動作成
+  const submitFeedback = async (
+    payload: FeedbackSubmitPayload
+  ): Promise<FeedbackSubmitResult> => {
+    const response = await fetch(`${apiUrl}/feedback`, {
+      method: 'POST',
+      headers: buildHeaders(true),
+      body: JSON.stringify(payload),
+    });
+
+    let data: { issueNumber?: number | null; message?: string } = {};
+    try {
+      data = await response.json();
+    } catch {
+      // JSON パース失敗時はデフォルトメッセージでフォールバック
+    }
+
+    if (!response.ok) {
+      throw new Error(resolveFeedbackErrorMessage(response.status, data.message));
+    }
+
+    return {
+      issueNumber: typeof data.issueNumber === 'number' ? data.issueNumber : null,
+      message: data.message || '改善提案を送信しました！ありがとうございます。',
+    };
+  };
+
   return (
     <div className="min-h-screen bg-gradient-to-br from-blue-50 to-indigo-100 py-8 px-4 sm:px-6 lg:px-8 font-sans text-slate-800">
       <div className="max-w-md mx-auto bg-white/80 backdrop-blur-xl rounded-2xl shadow-xl overflow-hidden border border-white/50">
         <div className="px-6 py-7 sm:p-10">
-          <h1 className="text-3xl font-extrabold text-center text-slate-900 mb-2 tracking-tight">
-            買い物リスト
-          </h1>
+          <div className="grid grid-cols-[1fr_auto_1fr] items-center gap-2 mb-2">
+            <div aria-hidden="true" />
+            <h1 className="text-2xl sm:text-3xl font-extrabold text-center text-slate-900 tracking-tight whitespace-nowrap">
+              買い物リスト
+            </h1>
+            <button
+              type="button"
+              onClick={() => setIsFeedbackOpen(true)}
+              aria-label="改善提案を送る"
+              className="justify-self-end inline-flex items-center gap-1 px-2.5 py-1.5 text-xs font-semibold text-indigo-700 bg-indigo-50 hover:bg-indigo-100 border border-indigo-200/80 rounded-full transition-colors whitespace-nowrap cursor-pointer"
+            >
+              <span aria-hidden="true">💡</span>
+              <span>要望</span>
+            </button>
+          </div>
           <p className="text-center text-slate-500 text-sm mb-5 break-all min-h-[1.25rem]">
             {liffError && <span className="text-red-500">{liffError}</span>}
           </p>
@@ -559,6 +605,13 @@ const App: React.FC = () => {
           )}
         </div>
       </div>
+
+      <FeedbackModal
+        isOpen={isFeedbackOpen}
+        isLineLoggedIn={Boolean(lineUserId)}
+        onSubmit={submitFeedback}
+        onClose={() => setIsFeedbackOpen(false)}
+      />
     </div>
   );
 };

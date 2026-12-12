@@ -123,4 +123,48 @@ describe('KaimonoListCdkStack', () => {
     const dependsOnList = Array.isArray(htmlDependsOn) ? htmlDependsOn : [htmlDependsOn];
     expect(dependsOnList).toContain(assetsLogicalId);
   });
+
+  test('改善提案用 /feedback エンドポイントと最小権限の SSM 読み取りポリシーが構成されていること', () => {
+    template.hasResourceProperties('AWS::ApiGateway::Resource', {
+      PathPart: 'feedback',
+    });
+
+    template.hasResourceProperties('AWS::Lambda::Function', {
+      FunctionName: 'KaimonoListApiHandler',
+      Environment: {
+        Variables: Match.objectLike({
+          GITHUB_REPO: 'dera-p/shopping_list_app',
+          SSM_GITHUB_TOKEN_PARAM: '/kaimono-list/github-issue-token',
+          SSM_ALLOWED_USERS_PARAM: '/kaimono-list/allowed-feedback-user-ids',
+        }),
+      },
+    });
+
+    template.hasResourceProperties('AWS::IAM::Policy', {
+      PolicyDocument: {
+        Statement: Match.arrayWith([
+          Match.objectLike({
+            Action: 'ssm:GetParameter',
+            Effect: 'Allow',
+            Resource: Match.arrayWith([
+              Match.objectLike({
+                'Fn::Join': Match.arrayWith([
+                  Match.arrayWith([
+                    Match.stringLikeRegexp(':parameter/kaimono-list/github-issue-token$'),
+                  ]),
+                ]),
+              }),
+              Match.objectLike({
+                'Fn::Join': Match.arrayWith([
+                  Match.arrayWith([
+                    Match.stringLikeRegexp(':parameter/kaimono-list/allowed-feedback-user-ids$'),
+                  ]),
+                ]),
+              }),
+            ]),
+          }),
+        ]),
+      },
+    });
+  });
 });

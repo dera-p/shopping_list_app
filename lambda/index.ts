@@ -2,6 +2,7 @@ import { DynamoDBClient } from "@aws-sdk/client-dynamodb";
 import { DynamoDBDocumentClient, PutCommand, GetCommand, UpdateCommand, QueryCommand, DeleteCommand } from "@aws-sdk/lib-dynamodb";
 import { APIGatewayProxyEvent, APIGatewayProxyResult } from 'aws-lambda';
 import { v4 as uuidv4 } from 'uuid'; // itemId生成用
+import { FEEDBACK_RATE_LIMIT_LIST_ID, handleFeedbackRequest } from './feedback.js';
 
 const client = new DynamoDBClient({});
 const docClient = DynamoDBDocumentClient.from(client);
@@ -28,6 +29,34 @@ export const handler = async (event: APIGatewayProxyEvent): Promise<APIGatewayPr
         let listId: string | undefined;
         let itemId: string | undefined;
 
+        // CORS プリフライト（/lists, /feedback 共通）
+        if (httpMethod === 'OPTIONS') {
+            return {
+                statusCode: 200,
+                headers: {
+                    'Access-Control-Allow-Origin': '*',
+                    'Access-Control-Allow-Headers': 'Content-Type,X-Line-User-Id',
+                    'Access-Control-Allow-Methods': 'GET,POST,PUT,DELETE,OPTIONS'
+                },
+                body: ''
+            };
+        }
+
+        // アプリ内改善提案フォーム（POST /feedback）
+        if (pathParts[0] === 'feedback' && pathParts.length === 1) {
+            if (httpMethod === 'POST') {
+                return await handleFeedbackRequest(event, {
+                    docClient,
+                    tableName: TABLE_NAME,
+                });
+            }
+            return {
+                statusCode: 405,
+                headers: { 'Access-Control-Allow-Origin': '*' },
+                body: JSON.stringify({ message: 'Method Not Allowed' }),
+            };
+        }
+
         // パス構造: /lists (GET, POST)
         //            /lists/{listId} (GET, DELETE)
         //            /lists/{listId}/items (POST)
@@ -39,6 +68,14 @@ export const handler = async (event: APIGatewayProxyEvent): Promise<APIGatewayPr
             }
             if (pathParts.length > 3 && pathParts[2] === 'items') {
                 itemId = pathParts[3];
+            }
+            // 内部レート制限用の予約 listId への外部アクセスを遮断
+            if (listId === FEEDBACK_RATE_LIMIT_LIST_ID) {
+                return {
+                    statusCode: 403,
+                    headers: { 'Access-Control-Allow-Origin': '*' },
+                    body: JSON.stringify({ message: 'Forbidden' }),
+                };
             }
         } else {
             return {
@@ -217,17 +254,6 @@ export const handler = async (event: APIGatewayProxyEvent): Promise<APIGatewayPr
                     };
                 }
                 break;
-
-            case 'OPTIONS':
-                return {
-                    statusCode: 200,
-                    headers: {
-                        'Access-Control-Allow-Origin': '*',
-                        'Access-Control-Allow-Headers': 'Content-Type,X-Line-User-Id',
-                        'Access-Control-Allow-Methods': 'GET,POST,PUT,DELETE,OPTIONS'
-                    },
-                    body: ''
-                };
 
             default:
                 return {
