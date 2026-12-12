@@ -100,7 +100,7 @@ const FeedbackModal: React.FC<FeedbackModalProps> = ({
       const last = focusables[focusables.length - 1];
       const active = document.activeElement as HTMLElement | null;
 
-      if (!active || !dialog.contains(active)) {
+      if (!active || active === dialog || !dialog.contains(active)) {
         e.preventDefault();
         (e.shiftKey ? last : first).focus();
       } else if (e.shiftKey && active === first) {
