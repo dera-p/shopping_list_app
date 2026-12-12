@@ -134,16 +134,29 @@ export class KaimonoListCdkStack extends cdk.Stack {
       runtime: lambda.Runtime.NODEJS_18_X, // Node.jsのランタイムバージョン
       environment: {
         TABLE_NAME: shoppingListTable.tableName, // 環境変数でDynamoDBテーブル名を渡す
+        GITHUB_REPO: 'dera-p/shopping_list_app', // 改善提案Issueの作成先リポジトリ
+        SSM_GITHUB_TOKEN_PARAM: '/kaimono-list/github-issue-token',
+        SSM_ALLOWED_USERS_PARAM: '/kaimono-list/allowed-feedback-user-ids',
       },
       bundling: { // esbuildの設定
         externalModules: ['@aws-sdk'], // AWS SDKはLambdaランタイムに含まれるのでバンドルしない
       },
       memorySize: 128,
-      timeout: cdk.Duration.seconds(10),
+      timeout: cdk.Duration.seconds(15),
     });
 
-    // 9. Lambda関数にDynamoDBへの読み書き権限を付与
+    // 9. Lambda関数にDynamoDBへの読み書き権限と最小限のSSM読み取り権限を付与
     shoppingListTable.grantReadWriteData(apiLambda);
+    apiLambda.addToRolePolicy(
+      new iam.PolicyStatement({
+        effect: iam.Effect.ALLOW,
+        actions: ['ssm:GetParameter'],
+        resources: [
+          `arn:aws:ssm:${cdk.Stack.of(this).region}:${cdk.Stack.of(this).account}:parameter/kaimono-list/github-issue-token`,
+          `arn:aws:ssm:${cdk.Stack.of(this).region}:${cdk.Stack.of(this).account}:parameter/kaimono-list/allowed-feedback-user-ids`,
+        ],
+      })
+    );
 
     // 10. API Gatewayを作成
     const api = new apigw.RestApi(this, 'KaimonoListApi', {
@@ -173,6 +186,11 @@ export class KaimonoListCdkStack extends cdk.Stack {
     itemIdResource.addMethod('GET', new apigw.LambdaIntegration(apiLambda)); // GET /lists/{listId}/items/{itemId}
     itemIdResource.addMethod('PUT', new apigw.LambdaIntegration(apiLambda)); // PUT /lists/{listId}/items/{itemId}
     itemIdResource.addMethod('DELETE', new apigw.LambdaIntegration(apiLambda)); // DELETE /lists/{listId}/items/{itemId}
+
+    // /feedback（アプリ内改善提案フォーム → GitHub Issue 自動作成）
+    const feedbackResource = api.root.addResource('feedback');
+    feedbackResource.addMethod('OPTIONS', new apigw.LambdaIntegration(apiLambda));
+    feedbackResource.addMethod('POST', new apigw.LambdaIntegration(apiLambda));
 
 
     // 12. API GatewayのURLをCDKの出力として表示
