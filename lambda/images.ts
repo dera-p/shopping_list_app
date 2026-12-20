@@ -39,7 +39,21 @@ const CORS_HEADERS = {
   'Content-Type': 'application/json',
 };
 
-const defaultS3Client = new S3Client({});
+/**
+ * ブラウザからの Presigned PUT アップロードが AWS SDK v3 の自動 CRC32 署名（空ボディ扱い）で
+ * 失敗しないよう、チェックサム計算を必須時のみに限定した S3Client を生成する
+ */
+export function createDefaultS3Client(
+  overrides: ConstructorParameters<typeof S3Client>[0] = {}
+): S3Client {
+  return new S3Client({
+    requestChecksumCalculation: 'WHEN_REQUIRED',
+    responseChecksumValidation: 'WHEN_REQUIRED',
+    ...overrides,
+  });
+}
+
+const defaultS3Client = createDefaultS3Client();
 
 export interface ImageRecord {
   listId: string;

@@ -18,10 +18,12 @@ import {
 } from '@aws-sdk/lib-dynamodb';
 import type { APIGatewayProxyEvent } from 'aws-lambda';
 import { resetAuthCacheForTest } from '../lambda/auth.js';
+import { getSignedUrl } from '@aws-sdk/s3-request-presigner';
 import {
   IMAGES_META_LIST_ID,
   IMAGE_RETENTION_SECONDS,
   MAX_IMAGE_BYTES,
+  createDefaultS3Client,
   handleImagesRequest,
   isValidImageId,
   validateUploadUrlPayload,
@@ -169,6 +171,25 @@ describe('handleImagesRequest（認証・Presigned URL・180日期限・削除�
 
   afterEach(() => {
     jest.restoreAllMocks();
+  });
+
+  test('createDefaultS3Client で生成した Presigned PUT URL に空ボディ用 CRC32 チェックサムが混入しないこと', async () => {
+    const client = createDefaultS3Client({
+      region: 'ap-northeast-1',
+      credentials: { accessKeyId: 'test-key', secretAccessKey: 'test-secret' },
+    });
+    const url = await getSignedUrl(
+      client,
+      new PutObjectCommand({
+        Bucket: 'kaimono-list-images-test',
+        Key: 'images/sample.jpg',
+        ContentType: 'image/jpeg',
+        ContentLength: 1024,
+      }),
+      { expiresIn: 300 }
+    );
+    expect(url).not.toContain('x-amz-checksum-crc32');
+    expect(url).not.toContain('x-amz-sdk-checksum-algorithm');
   });
 
   test('Bearer トークンなしは 401、未許可ユーザーは 403 を返すこと', async () => {
