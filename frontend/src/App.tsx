@@ -22,7 +22,11 @@ import {
   applyOptimisticToggle,
   upsertItem,
 } from './utils/optimisticItems';
-import { isSheetCacheStale } from './utils/searchItems';
+import {
+  areSheetsEqual,
+  isSheetCacheStale,
+  resolveSearchCoverageStatus,
+} from './utils/searchItems';
 
 import liff from '@line/liff';
 
@@ -58,9 +62,13 @@ const App: React.FC = () => {
   const [liffError, setLiffError] = useState<string>('');
   const [swipeOffsetX, setSwipeOffsetX] = useState<number>(0);
   const [isFeedbackOpen, setIsFeedbackOpen] = useState<boolean>(false);
-  const [isLoadingOtherSheets, setIsLoadingOtherSheets] = useState<boolean>(false);
+  const [sheetsLoadError, setSheetsLoadError] = useState<boolean>(false);
+  const [loadedSheetMap, setLoadedSheetMap] = useState<Record<string, boolean>>({});
+  const [failedSheetMap, setFailedSheetMap] = useState<Record<string, boolean>>({});
+  const [isLoadingAnySheet, setIsLoadingAnySheet] = useState<boolean>(false);
 
   const touchStartRef = useRef<{ x: number; y: number } | null>(null);
+  const sheetsRef = useRef<Sheet[]>(INITIAL_SHEETS);
   const sheetsRequestSeqRef = useRef<number>(0);
   const itemsRequestSeqRef = useRef<Record<string, number>>({});
   const itemMutationSeqRef = useRef<Record<string, number>>({});
@@ -69,7 +77,9 @@ const App: React.FC = () => {
   const resyncNeededBySheetRef = useRef<Record<string, boolean>>({});
   const loadedSheetsRef = useRef<Record<string, boolean>>({});
   const sheetLoadedAtRef = useRef<Record<string, number>>({});
-  const inFlightOtherSheetLoadsRef = useRef<Set<string>>(new Set());
+  const inFlightSheetLoadSeqRef = useRef<Record<string, number>>({});
+
+  sheetsRef.current = sheets;
 
   useEffect(() => {
     // LIFF 初期化
@@ -103,7 +113,7 @@ const App: React.FC = () => {
     [lineUserId]
   );
 
-  // シート一覧（__sheets__）を取得して家族全員へ同期（世代番号で古い応答の上書きを防止）
+  // シート一覧（__sheets__）を取得して家族全員へ同期（世代番号で古い応答の上書きを防止・同一一覧は参照維持）
   const loadSheets = useCallback(async () => {
     const reqSeq = ++sheetsRequestSeqRef.current;
     try {
@@ -115,10 +125,15 @@ const App: React.FC = () => {
       if (reqSeq !== sheetsRequestSeqRef.current) {
         return;
       }
-      setSheets(normalizeSheets(rawItems));
+      const nextSheets = normalizeSheets(rawItems);
+      setSheets((prev) => (areSheetsEqual(prev, nextSheets) ? prev : nextSheets));
       setHasLoadedSheets(true);
+      setSheetsLoadError(false);
     } catch (error) {
       console.error('Error loading sheets:', error);
+      if (reqSeq === sheetsRequestSeqRef.current) {
+        setSheetsLoadError(true);
+      }
     }
   }, [buildHeaders]);
 
@@ -127,6 +142,8 @@ const App: React.FC = () => {
     async (sheetId: string) => {
       const reqSeq = (itemsRequestSeqRef.current[sheetId] ?? 0) + 1;
       itemsRequestSeqRef.current[sheetId] = reqSeq;
+      inFlightSheetLoadSeqRef.current[sheetId] = reqSeq;
+      setIsLoadingAnySheet(true);
       try {
         const response = await fetch(`${apiUrl}/lists/${encodeURIComponent(sheetId)}`, {
           headers: buildHeaders(),
@@ -138,12 +155,27 @@ const App: React.FC = () => {
         }
         loadedSheetsRef.current[sheetId] = true;
         sheetLoadedAtRef.current[sheetId] = Date.now();
+        setLoadedSheetMap((prev) => (prev[sheetId] ? prev : { ...prev, [sheetId]: true }));
+        setFailedSheetMap((prev) => {
+          if (!prev[sheetId]) return prev;
+          const next = { ...prev };
+          delete next[sheetId];
+          return next;
+        });
         setItemsBySheet((prev) => ({
           ...prev,
           [sheetId]: loadedItems,
         }));
       } catch (error) {
         console.error('Error loading items:', error);
+        if (itemsRequestSeqRef.current[sheetId] === reqSeq) {
+          setFailedSheetMap((prev) => (prev[sheetId] ? prev : { ...prev, [sheetId]: true }));
+        }
+      } finally {
+        if (inFlightSheetLoadSeqRef.current[sheetId] === reqSeq) {
+          delete inFlightSheetLoadSeqRef.current[sheetId];
+          setIsLoadingAnySheet(Object.keys(inFlightSheetLoadSeqRef.current).length > 0);
+        }
       }
     },
     [buildHeaders]
@@ -207,34 +239,52 @@ const App: React.FC = () => {
   }, [activeSheetId, loadSheets, loadItems]);
 
   // 検索欄フォーカス・入力時に未読込またはキャッシュ期限切れの他シートのみ省エネ取得する
+  // sheetsRef を参照することで 5 秒ポーリングによる不要な再実行を防止する
   const loadOtherSheetsIfStale = useCallback(() => {
     const nowMs = Date.now();
-    const staleSheets = sheets.filter(
+    const staleSheets = sheetsRef.current.filter(
       (sheet) =>
         sheet.id !== activeSheetId &&
         isSheetCacheStale(sheetLoadedAtRef.current[sheet.id], nowMs) &&
         (pendingMutationsBySheetRef.current[sheet.id] ?? 0) === 0 &&
-        !inFlightOtherSheetLoadsRef.current.has(sheet.id)
+        inFlightSheetLoadSeqRef.current[sheet.id] === undefined
     );
 
     if (staleSheets.length === 0) {
       return;
     }
 
-    for (const sheet of staleSheets) {
-      inFlightOtherSheetLoadsRef.current.add(sheet.id);
-    }
-    setIsLoadingOtherSheets(true);
+    void Promise.allSettled(staleSheets.map((sheet) => loadItems(sheet.id)));
+  }, [activeSheetId, loadItems]);
 
-    void Promise.allSettled(
-      staleSheets.map((sheet) =>
-        loadItems(sheet.id).finally(() => {
-          inFlightOtherSheetLoadsRef.current.delete(sheet.id);
-          setIsLoadingOtherSheets(inFlightOtherSheetLoadsRef.current.size > 0);
-        })
-      )
+  // 取得失敗・未完了シートを手動再試行する（シート一覧・表示中シート含む）
+  const retrySearchLoad = useCallback(() => {
+    if (!hasLoadedSheets || sheetsLoadError) {
+      void loadSheets();
+    }
+    const targets = sheetsRef.current.filter(
+      (sheet) =>
+        (!loadedSheetsRef.current[sheet.id] || failedSheetMap[sheet.id]) &&
+        (pendingMutationsBySheetRef.current[sheet.id] ?? 0) === 0 &&
+        inFlightSheetLoadSeqRef.current[sheet.id] === undefined
     );
-  }, [sheets, activeSheetId, loadItems]);
+    if (targets.length > 0) {
+      void Promise.allSettled(targets.map((sheet) => loadItems(sheet.id)));
+    }
+  }, [hasLoadedSheets, sheetsLoadError, failedSheetMap, loadSheets, loadItems]);
+
+  const searchCoverageStatus = useMemo(
+    () =>
+      resolveSearchCoverageStatus({
+        hasLoadedSheets,
+        sheetsLoadError,
+        sheets,
+        loadedSheetIds: loadedSheetMap,
+        failedSheetIds: failedSheetMap,
+        isLoadingAnySheet,
+      }),
+    [hasLoadedSheets, sheetsLoadError, sheets, loadedSheetMap, failedSheetMap, isLoadingAnySheet]
+  );
 
   const activeItems = itemsBySheet[activeSheetId] ?? [];
 
@@ -399,6 +449,7 @@ const App: React.FC = () => {
       if (created.itemId) {
         loadedSheetsRef.current[created.itemId] = true;
         sheetLoadedAtRef.current[created.itemId] = Date.now();
+        setLoadedSheetMap((prev) => ({ ...prev, [created.itemId]: true }));
         setItemsBySheet((prev) => ({ ...prev, [created.itemId]: [] }));
         setActiveSheetId(created.itemId);
       }
@@ -476,8 +527,20 @@ const App: React.FC = () => {
       delete loadedSheetsRef.current[sheetId];
       delete sheetLoadedAtRef.current[sheetId];
       delete resyncNeededBySheetRef.current[sheetId];
-      inFlightOtherSheetLoadsRef.current.delete(sheetId);
-      setIsLoadingOtherSheets(inFlightOtherSheetLoadsRef.current.size > 0);
+      delete inFlightSheetLoadSeqRef.current[sheetId];
+      setIsLoadingAnySheet(Object.keys(inFlightSheetLoadSeqRef.current).length > 0);
+      setLoadedSheetMap((prev) => {
+        if (!prev[sheetId]) return prev;
+        const next = { ...prev };
+        delete next[sheetId];
+        return next;
+      });
+      setFailedSheetMap((prev) => {
+        if (!prev[sheetId]) return prev;
+        const next = { ...prev };
+        delete next[sheetId];
+        return next;
+      });
       setItemsBySheet((prev) => {
         const next = { ...prev };
         delete next[sheetId];
@@ -629,8 +692,9 @@ const App: React.FC = () => {
               sheets={sheets}
               itemsBySheet={itemsBySheet}
               activeSheetId={activeSheetId}
-              isLoadingOtherSheets={isLoadingOtherSheets}
+              searchCoverageStatus={searchCoverageStatus}
               onSearchActivate={loadOtherSheetsIfStale}
+              onRetrySearchLoad={retrySearchLoad}
               onSelectSheet={setActiveSheetId}
               onRestoreItem={(sheetId, itemId) => {
                 void toggleDone(itemId, false, sheetId);

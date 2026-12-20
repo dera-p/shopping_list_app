@@ -1,9 +1,11 @@
 import type { Item, Sheet } from '../frontend/src/types.js';
 import {
   OTHER_SHEET_CACHE_TTL_MS,
+  areSheetsEqual,
   hasExactUncheckedDuplicate,
   isSheetCacheStale,
   normalizeSearchText,
+  resolveSearchCoverageStatus,
   searchItemsAcrossSheets,
 } from '../frontend/src/utils/searchItems.js';
 
@@ -105,5 +107,101 @@ describe('isSheetCacheStale', () => {
     expect(isSheetCacheStale(Number.NaN, now)).toBe(true);
     expect(isSheetCacheStale(now - (OTHER_SHEET_CACHE_TTL_MS - 1), now)).toBe(false);
     expect(isSheetCacheStale(now - OTHER_SHEET_CACHE_TTL_MS, now)).toBe(true);
+  });
+});
+
+describe('resolveSearchCoverageStatus と areSheetsEqual', () => {
+  const sheets: Sheet[] = [
+    { id: 'myFamilyList', name: 'スーパー', isDefault: true },
+    { id: 'pharmacy', name: '薬局', isDefault: false },
+  ];
+
+  test('全シート取得成功時のみ complete を返し、未完了・失敗時は loading / error を返すこと', () => {
+    expect(
+      resolveSearchCoverageStatus({
+        hasLoadedSheets: true,
+        sheetsLoadError: false,
+        sheets,
+        loadedSheetIds: { myFamilyList: true, pharmacy: true },
+        failedSheetIds: {},
+        isLoadingAnySheet: false,
+      })
+    ).toBe('complete');
+
+    // 初回シート一覧未取得
+    expect(
+      resolveSearchCoverageStatus({
+        hasLoadedSheets: false,
+        sheetsLoadError: false,
+        sheets,
+        loadedSheetIds: { myFamilyList: true, pharmacy: true },
+        failedSheetIds: {},
+        isLoadingAnySheet: false,
+      })
+    ).toBe('loading');
+
+    // 一部シート未読込
+    expect(
+      resolveSearchCoverageStatus({
+        hasLoadedSheets: true,
+        sheetsLoadError: false,
+        sheets,
+        loadedSheetIds: { myFamilyList: true },
+        failedSheetIds: {},
+        isLoadingAnySheet: false,
+      })
+    ).toBe('loading');
+
+    // 一部シート取得失敗
+    expect(
+      resolveSearchCoverageStatus({
+        hasLoadedSheets: true,
+        sheetsLoadError: false,
+        sheets,
+        loadedSheetIds: { myFamilyList: true },
+        failedSheetIds: { pharmacy: true },
+        isLoadingAnySheet: false,
+      })
+    ).toBe('error');
+
+    // シート一覧取得失敗
+    expect(
+      resolveSearchCoverageStatus({
+        hasLoadedSheets: false,
+        sheetsLoadError: true,
+        sheets,
+        loadedSheetIds: {},
+        failedSheetIds: {},
+        isLoadingAnySheet: false,
+      })
+    ).toBe('error');
+
+    // 通信中は loading
+    expect(
+      resolveSearchCoverageStatus({
+        hasLoadedSheets: true,
+        sheetsLoadError: false,
+        sheets,
+        loadedSheetIds: { myFamilyList: true },
+        failedSheetIds: { pharmacy: true },
+        isLoadingAnySheet: true,
+      })
+    ).toBe('loading');
+  });
+
+  test('areSheetsEqual が同一内容のシート一覧を正しく比較できること', () => {
+    expect(
+      areSheetsEqual(sheets, [
+        { id: 'myFamilyList', name: 'スーパー', isDefault: true },
+        { id: 'pharmacy', name: '薬局', isDefault: false },
+      ])
+    ).toBe(true);
+    expect(
+      areSheetsEqual(sheets, [
+        { id: 'myFamilyList', name: 'スーパー改', isDefault: true },
+        { id: 'pharmacy', name: '薬局', isDefault: false },
+      ])
+    ).toBe(false);
+    expect(areSheetsEqual(sheets, [sheets[0]])).toBe(false);
   });
 });

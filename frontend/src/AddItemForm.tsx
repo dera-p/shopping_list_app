@@ -1,6 +1,7 @@
-import React, { useEffect, useMemo, useState } from 'react';
+import React, { useEffect, useMemo, useRef, useState } from 'react';
 import { Item, Sheet } from './types';
 import {
+  SearchCoverageStatus,
   hasExactUncheckedDuplicate,
   normalizeSearchText,
   searchItemsAcrossSheets,
@@ -11,8 +12,9 @@ interface AddItemFormProps {
   sheets: Sheet[];
   itemsBySheet: Record<string, Item[]>;
   activeSheetId: string;
-  isLoadingOtherSheets: boolean;
+  searchCoverageStatus: SearchCoverageStatus;
   onSearchActivate: () => void;
+  onRetrySearchLoad: () => void;
   onSelectSheet: (sheetId: string) => void;
   onRestoreItem: (sheetId: string, itemId: string) => void;
 }
@@ -22,12 +24,14 @@ const AddItemForm: React.FC<AddItemFormProps> = ({
   sheets,
   itemsBySheet,
   activeSheetId,
-  isLoadingOtherSheets,
+  searchCoverageStatus,
   onSearchActivate,
+  onRetrySearchLoad,
   onSelectSheet,
   onRestoreItem,
 }) => {
   const [text, setText] = useState('');
+  const knownSheetIdsRef = useRef<Set<string>>(new Set(sheets.map((s) => s.id)));
 
   const hasQuery = useMemo(() => normalizeSearchText(text).length > 0, [text]);
 
@@ -38,12 +42,21 @@ const AddItemForm: React.FC<AddItemFormProps> = ({
 
   const hasExactDuplicate = useMemo(() => hasExactUncheckedDuplicate(matches), [matches]);
 
-  // 入力中に初回シート一覧ロードや他端末のシート追加が完了した場合も、未読込シートを自動確認する
+  // 入力中に「新しいシート ID」が実際に増えた場合のみ未読込シートを追加取得する（同一一覧の再取得を防止）
   useEffect(() => {
-    if (hasQuery) {
+    let hasNewSheet = false;
+    for (const sheet of sheets) {
+      if (!knownSheetIdsRef.current.has(sheet.id)) {
+        hasNewSheet = true;
+        break;
+      }
+    }
+    knownSheetIdsRef.current = new Set(sheets.map((s) => s.id));
+
+    if (hasQuery && hasNewSheet) {
       onSearchActivate();
     }
-  }, [hasQuery, onSearchActivate]);
+  }, [sheets, hasQuery, onSearchActivate]);
 
   const handleSubmit = (e: React.FormEvent) => {
     e.preventDefault();
@@ -143,9 +156,11 @@ const AddItemForm: React.FC<AddItemFormProps> = ({
           className={`rounded-xl border p-3 space-y-2.5 text-sm ${
             hasExactDuplicate
               ? 'bg-amber-50/90 border-amber-300'
-              : matches.length > 0 || isLoadingOtherSheets
-                ? 'bg-slate-50 border-slate-200'
-                : 'bg-emerald-50/70 border-emerald-200'
+              : searchCoverageStatus === 'error' && matches.length === 0
+                ? 'bg-amber-50/70 border-amber-200'
+                : matches.length > 0 || searchCoverageStatus !== 'complete'
+                  ? 'bg-slate-50 border-slate-200'
+                  : 'bg-emerald-50/70 border-emerald-200'
           }`}
         >
           <div
@@ -161,18 +176,34 @@ const AddItemForm: React.FC<AddItemFormProps> = ({
               <span className="text-slate-700">
                 登録済みの似た商品（{matches.length}件）
               </span>
-            ) : isLoadingOtherSheets ? (
-              <span className="text-slate-600">他シートを含めて確認中...</span>
+            ) : searchCoverageStatus === 'error' ? (
+              <span className="text-amber-800">
+                一部シートの確認に失敗しました（未確認のシートがあります）
+              </span>
+            ) : searchCoverageStatus === 'loading' ? (
+              <span className="text-slate-600">全シートを含めて確認中...</span>
             ) : (
               <span className="text-emerald-700">
                 重複する登録はありません。このまま追加できます
               </span>
             )}
-            {matches.length > 0 && isLoadingOtherSheets && (
-              <span className="text-[11px] font-normal text-slate-500 flex-shrink-0">
-                他シート確認中...
-              </span>
-            )}
+
+            <div className="flex items-center gap-1.5 flex-shrink-0">
+              {matches.length > 0 && searchCoverageStatus === 'loading' && (
+                <span className="text-[11px] font-normal text-slate-500">
+                  他シート確認中...
+                </span>
+              )}
+              {searchCoverageStatus === 'error' && (
+                <button
+                  type="button"
+                  onClick={onRetrySearchLoad}
+                  className="px-2 py-0.5 text-[11px] font-semibold text-amber-800 bg-amber-100 hover:bg-amber-200 rounded-md transition-colors cursor-pointer"
+                >
+                  再試行
+                </button>
+              )}
+            </div>
           </div>
 
           {matches.length > 0 && (

@@ -136,3 +136,58 @@ export function isSheetCacheStale(
   }
   return nowMs - lastLoadedAt >= ttlMs;
 }
+
+export type SearchCoverageStatus = 'complete' | 'loading' | 'error';
+
+export interface SearchCoverageParams {
+  hasLoadedSheets: boolean;
+  sheetsLoadError: boolean;
+  sheets: readonly Sheet[];
+  loadedSheetIds: Readonly<Record<string, boolean | undefined>>;
+  failedSheetIds: Readonly<Record<string, boolean | undefined>>;
+  isLoadingAnySheet: boolean;
+}
+
+/**
+ * 全シートの重複確認カバレッジ状態を判定する
+ * - 全シート（シート一覧含む）の取得が成功したときのみ 'complete' を返す
+ * - 取得失敗がある場合は 'error'、未完了・通信中は 'loading' を返す
+ */
+export function resolveSearchCoverageStatus(
+  params: SearchCoverageParams
+): SearchCoverageStatus {
+  if (params.isLoadingAnySheet) {
+    return 'loading';
+  }
+  if (params.sheetsLoadError) {
+    return 'error';
+  }
+  if (!params.hasLoadedSheets) {
+    return 'loading';
+  }
+
+  let hasUnloaded = false;
+  for (const sheet of params.sheets) {
+    if (params.failedSheetIds[sheet.id]) {
+      return 'error';
+    }
+    if (!params.loadedSheetIds[sheet.id]) {
+      hasUnloaded = true;
+    }
+  }
+
+  return hasUnloaded ? 'loading' : 'complete';
+}
+
+/**
+ * シート一覧の中身（ID・名前・デフォルト属性の並び）が同一か判定する
+ */
+export function areSheetsEqual(a: readonly Sheet[], b: readonly Sheet[]): boolean {
+  if (a.length !== b.length) return false;
+  for (let i = 0; i < a.length; i++) {
+    if (a[i].id !== b[i].id || a[i].name !== b[i].name || a[i].isDefault !== b[i].isDefault) {
+      return false;
+    }
+  }
+  return true;
+}
