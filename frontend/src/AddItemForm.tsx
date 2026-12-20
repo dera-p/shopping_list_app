@@ -1,5 +1,5 @@
 import React, { useEffect, useMemo, useRef, useState } from 'react';
-import { Item, Sheet } from './types';
+import { Item, LibraryImage, Sheet } from './types';
 import {
   SearchCoverageStatus,
   hasExactUncheckedDuplicate,
@@ -8,11 +8,14 @@ import {
 } from './utils/searchItems';
 
 interface AddItemFormProps {
-  onAddItem: (text: string) => void;
+  onAddItem: (text: string, imageId?: string) => void;
   sheets: Sheet[];
   itemsBySheet: Record<string, Item[]>;
   activeSheetId: string;
   searchCoverageStatus: SearchCoverageStatus;
+  pendingImage: LibraryImage | null;
+  onOpenImagePicker: (draftText: string) => void;
+  onClearPendingImage: () => void;
   onSearchActivate: () => void;
   onRetrySearchLoad: () => void;
   onSelectSheet: (sheetId: string) => void;
@@ -25,6 +28,9 @@ const AddItemForm: React.FC<AddItemFormProps> = ({
   itemsBySheet,
   activeSheetId,
   searchCoverageStatus,
+  pendingImage,
+  onOpenImagePicker,
+  onClearPendingImage,
   onSearchActivate,
   onRetrySearchLoad,
   onSelectSheet,
@@ -62,8 +68,9 @@ const AddItemForm: React.FC<AddItemFormProps> = ({
     e.preventDefault();
     const trimmed = text.trim();
     if (trimmed) {
-      onAddItem(trimmed);
+      onAddItem(trimmed, pendingImage?.imageId);
       setText('');
+      onClearPendingImage();
     }
   };
 
@@ -137,6 +144,33 @@ const AddItemForm: React.FC<AddItemFormProps> = ({
         )}
 
         <button
+          type="button"
+          onClick={() => onOpenImagePicker(text)}
+          aria-label={pendingImage ? '添付画像を変更' : '画像を添付'}
+          title={pendingImage ? '添付画像を変更' : '画像を添付'}
+          className={`px-2.5 py-2 transition-colors cursor-pointer flex-shrink-0 ${
+            pendingImage
+              ? 'text-indigo-600 hover:text-indigo-700'
+              : 'text-slate-400 hover:text-indigo-600'
+          }`}
+        >
+          <svg className="w-5 h-5" fill="none" viewBox="0 0 24 24" stroke="currentColor">
+            <path
+              strokeLinecap="round"
+              strokeLinejoin="round"
+              strokeWidth={2}
+              d="M3 9a2 2 0 012-2h.93a2 2 0 001.664-.89l.812-1.22A2 2 0 0110.07 4h3.86a2 2 0 011.664.89l.812 1.22A2 2 0 0018.07 7H19a2 2 0 012 2v9a2 2 0 01-2 2H5a2 2 0 01-2-2V9z"
+            />
+            <path
+              strokeLinecap="round"
+              strokeLinejoin="round"
+              strokeWidth={2}
+              d="M15 13a3 3 0 11-6 0 3 3 0 016 0z"
+            />
+          </svg>
+        </button>
+
+        <button
           type="submit"
           disabled={!text.trim()}
           className={`font-medium px-5 py-3 text-white transition-colors duration-200 disabled:opacity-50 disabled:cursor-not-allowed flex-shrink-0 cursor-pointer ${
@@ -148,6 +182,39 @@ const AddItemForm: React.FC<AddItemFormProps> = ({
           追加
         </button>
       </div>
+
+      {/* 追加予定の添付画像プレビューチップ */}
+      {pendingImage && (
+        <div className="flex items-center justify-between gap-2 px-3 py-2 rounded-xl bg-indigo-50/80 border border-indigo-200">
+          <div className="flex items-center gap-2.5 min-w-0">
+            <img
+              src={pendingImage.url}
+              alt={pendingImage.label}
+              className="w-10 h-10 rounded-lg object-cover border border-indigo-200 flex-shrink-0 bg-white"
+            />
+            <div className="min-w-0">
+              <p className="text-xs font-semibold text-indigo-900 truncate">
+                添付予定: {pendingImage.label}
+              </p>
+              <button
+                type="button"
+                onClick={() => onOpenImagePicker(text)}
+                className="text-[11px] text-indigo-600 hover:text-indigo-700 cursor-pointer"
+              >
+                画像を変更
+              </button>
+            </div>
+          </div>
+          <button
+            type="button"
+            onClick={onClearPendingImage}
+            aria-label="添付予定の画像を解除"
+            className="px-2 py-1 text-xs text-slate-500 hover:text-red-600 cursor-pointer flex-shrink-0"
+          >
+            外す
+          </button>
+        </div>
+      )}
 
       {/* 入力中のリアルタイム全シート横断検索・重複チェック結果 */}
       {hasQuery && (

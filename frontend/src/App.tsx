@@ -3,7 +3,9 @@ import ShoppingList from './ShoppingList';
 import AddItemForm from './AddItemForm';
 import SheetTabs from './SheetTabs';
 import FeedbackModal from './FeedbackModal';
-import { Item, Sheet } from './types';
+import ImagePickerModal from './ImagePickerModal';
+import ImageLightboxModal from './ImageLightboxModal';
+import { Item, LibraryImage, Sheet } from './types';
 import {
   FeedbackSubmitPayload,
   FeedbackSubmitResult,
@@ -19,9 +21,14 @@ import {
 } from './utils/sheets';
 import {
   applyOptimisticDelete,
+  applyOptimisticImage,
   applyOptimisticToggle,
   upsertItem,
 } from './utils/optimisticItems';
+import {
+  isImageLibraryRefreshNeeded,
+  resolveImageErrorMessage,
+} from './utils/images';
 import {
   areSheetsEqual,
   isSheetCacheStale,
@@ -66,6 +73,18 @@ const App: React.FC = () => {
   const [loadedSheetMap, setLoadedSheetMap] = useState<Record<string, boolean>>({});
   const [failedSheetMap, setFailedSheetMap] = useState<Record<string, boolean>>({});
   const [isLoadingAnySheet, setIsLoadingAnySheet] = useState<boolean>(false);
+  const [libraryImages, setLibraryImages] = useState<LibraryImage[]>([]);
+  const [isLoadingLibrary, setIsLoadingLibrary] = useState<boolean>(false);
+  const [libraryError, setLibraryError] = useState<string>('');
+  const [pendingAddImageId, setPendingAddImageId] = useState<string | null>(null);
+  const [imagePickerTarget, setImagePickerTarget] = useState<
+    | null
+    | { mode: 'add'; draftText: string }
+    | { mode: 'item'; sheetId: string; item: Item }
+  >(null);
+  const [lightboxTarget, setLightboxTarget] = useState<
+    null | { sheetId: string; item: Item }
+  >(null);
 
   const touchStartRef = useRef<{ x: number; y: number } | null>(null);
   const sheetsRef = useRef<Sheet[]>(INITIAL_SHEETS);
@@ -78,6 +97,9 @@ const App: React.FC = () => {
   const loadedSheetsRef = useRef<Record<string, boolean>>({});
   const sheetLoadedAtRef = useRef<Record<string, number>>({});
   const inFlightSheetLoadSeqRef = useRef<Record<string, number>>({});
+  const imageUrlExpiresAtRef = useRef<string | null>(null);
+  const isLibraryLoadingRef = useRef<boolean>(false);
+  const attemptedUnknownImageIdsRef = useRef<Set<string>>(new Set());
 
   sheetsRef.current = sheets;
 
@@ -105,6 +127,17 @@ const App: React.FC = () => {
     initLiff();
   }, []);
 
+  const getLiffAccessToken = useCallback((): string | null => {
+    try {
+      if (liff.isLoggedIn()) {
+        return liff.getAccessToken();
+      }
+    } catch {
+      return null;
+    }
+    return null;
+  }, []);
+
   const buildHeaders = useCallback(
     (includeJsonContentType = false): HeadersInit => ({
       ...(includeJsonContentType ? { 'Content-Type': 'application/json' } : {}),
@@ -112,6 +145,67 @@ const App: React.FC = () => {
     }),
     [lineUserId]
   );
+
+  // 過去 180 日以内の画像ライブラリと短寿命閲覧 URL を取得（期限切れ 5 分前に自動更新）
+  const loadImageLibrary = useCallback(
+    async (force = false) => {
+      if (!lineUserId) return;
+      if (!force && !isImageLibraryRefreshNeeded(imageUrlExpiresAtRef.current, Date.now())) {
+        return;
+      }
+      if (isLibraryLoadingRef.current) return;
+
+      const accessToken = getLiffAccessToken();
+      if (!accessToken) return;
+
+      isLibraryLoadingRef.current = true;
+      setIsLoadingLibrary(true);
+      setLibraryError('');
+      try {
+        const response = await fetch(`${apiUrl}/images`, {
+          headers: { Authorization: `Bearer ${accessToken}` },
+        });
+        let data: { images?: LibraryImage[]; urlExpiresAt?: string; message?: string } = {};
+        try {
+          data = await response.json();
+        } catch {
+          // JSON パース失敗時はデフォルトエラー文言を使用
+        }
+        if (!response.ok) {
+          throw new Error(resolveImageErrorMessage(response.status, data.message));
+        }
+        setLibraryImages(Array.isArray(data.images) ? data.images : []);
+        imageUrlExpiresAtRef.current = typeof data.urlExpiresAt === 'string' ? data.urlExpiresAt : null;
+      } catch (err) {
+        console.error('Error loading image library:', err);
+        setLibraryError(
+          err instanceof Error && err.message
+            ? err.message
+            : '画像ライブラリの読み込みに失敗しました。'
+        );
+      } finally {
+        isLibraryLoadingRef.current = false;
+        setIsLoadingLibrary(false);
+      }
+    },
+    [lineUserId, getLiffAccessToken]
+  );
+
+  useEffect(() => {
+    if (lineUserId) {
+      void loadImageLibrary(true);
+    }
+  }, [lineUserId, loadImageLibrary]);
+
+  const imagesById = useMemo(() => {
+    const map: Record<string, LibraryImage> = {};
+    for (const img of libraryImages) {
+      map[img.imageId] = img;
+    }
+    return map;
+  }, [libraryImages]);
+
+  const pendingAddImage = pendingAddImageId ? imagesById[pendingAddImageId] ?? null : null;
 
   // シート一覧（__sheets__）を取得して家族全員へ同期（世代番号で古い応答の上書きを防止・同一一覧は参照維持）
   const loadSheets = useCallback(async () => {
@@ -222,6 +316,7 @@ const App: React.FC = () => {
         stopPolling();
       } else {
         syncNow();
+        void loadImageLibrary(false);
         startPolling();
       }
     };
@@ -236,7 +331,26 @@ const App: React.FC = () => {
       stopPolling();
       document.removeEventListener('visibilitychange', handleVisibilityChange);
     };
-  }, [activeSheetId, loadSheets, loadItems]);
+  }, [activeSheetId, loadSheets, loadItems, loadImageLibrary]);
+
+  // 他端末で新しく添付された未知の imageId を検知したら、1回だけライブラリを再取得してサムネイルを同期
+  useEffect(() => {
+    if (!lineUserId) return;
+    const activeList = itemsBySheet[activeSheetId] ?? [];
+    const unknownIds = activeList
+      .map((item) => item.imageId)
+      .filter(
+        (id): id is string =>
+          Boolean(id) &&
+          !imagesById[id] &&
+          !attemptedUnknownImageIdsRef.current.has(id)
+      );
+    if (unknownIds.length === 0) return;
+    for (const id of unknownIds) {
+      attemptedUnknownImageIdsRef.current.add(id);
+    }
+    void loadImageLibrary(true);
+  }, [lineUserId, activeSheetId, itemsBySheet, imagesById, loadImageLibrary]);
 
   // 検索欄フォーカス・入力時に未読込またはキャッシュ期限切れの他シートのみ省エネ取得する
   // sheetsRef を参照することで 5 秒ポーリングによる不要な再実行を防止する
@@ -331,7 +445,7 @@ const App: React.FC = () => {
     return tracked;
   };
 
-  const addItem = async (text: string) => {
+  const addItem = async (text: string, imageId?: string) => {
     const targetSheetId = activeSheetId;
     const needsInitialSnapshot = !loadedSheetsRef.current[targetSheetId];
     beginSheetMutation(targetSheetId);
@@ -339,7 +453,10 @@ const App: React.FC = () => {
       const response = await fetch(`${apiUrl}/lists/${encodeURIComponent(targetSheetId)}/items`, {
         method: 'POST',
         headers: buildHeaders(true),
-        body: JSON.stringify({ text }),
+        body: JSON.stringify({
+          text,
+          ...(imageId ? { imageId } : {}),
+        }),
       });
       if (!response.ok) throw new Error('Failed to add item.');
       const created: Item = await response.json();
@@ -357,6 +474,144 @@ const App: React.FC = () => {
     } finally {
       await endSheetMutation(targetSheetId);
     }
+  };
+
+  // 既存アイテムの添付画像を変更・解除する（楽観的更新＋同一アイテム直列化）
+  const updateItemImage = async (
+    itemId: string,
+    imageId: string | null,
+    sheetIdOverride?: string
+  ) => {
+    const targetSheetId = sheetIdOverride ?? activeSheetId;
+    const mutationKey = `${targetSheetId}:${itemId}`;
+    const reqSeq = (itemMutationSeqRef.current[mutationKey] ?? 0) + 1;
+    itemMutationSeqRef.current[mutationKey] = reqSeq;
+
+    beginSheetMutation(targetSheetId);
+    setItemsBySheet((prev) => ({
+      ...prev,
+      [targetSheetId]: applyOptimisticImage(prev[targetSheetId], itemId, imageId),
+    }));
+
+    await enqueueItemMutation(mutationKey, async () => {
+      try {
+        const response = await fetch(
+          `${apiUrl}/lists/${encodeURIComponent(targetSheetId)}/items/${encodeURIComponent(itemId)}`,
+          {
+            method: 'PUT',
+            headers: buildHeaders(true),
+            body: JSON.stringify({ imageId }),
+          }
+        );
+        if (response.status === 404) {
+          resyncNeededBySheetRef.current[targetSheetId] = true;
+          return;
+        }
+        if (!response.ok) throw new Error('Failed to update item image.');
+        const updated: Item = await response.json();
+        if (itemMutationSeqRef.current[mutationKey] === reqSeq && updated?.itemId) {
+          setItemsBySheet((prev) => ({
+            ...prev,
+            [targetSheetId]: upsertItem(prev[targetSheetId], updated),
+          }));
+        }
+      } catch (error) {
+        console.error('Error updating item image:', error);
+        resyncNeededBySheetRef.current[targetSheetId] = true;
+      } finally {
+        await endSheetMutation(targetSheetId);
+      }
+    });
+  };
+
+  // Presigned PUT → S3 直接アップロード → confirm で画像を登録し、ライブラリへ反映
+  const uploadImage = async (
+    blob: Blob,
+    contentType: string,
+    label: string
+  ): Promise<LibraryImage> => {
+    const accessToken = getLiffAccessToken();
+    if (!accessToken) {
+      throw new Error(resolveImageErrorMessage(401));
+    }
+
+    const presignRes = await fetch(`${apiUrl}/images/upload-url`, {
+      method: 'POST',
+      headers: {
+        'Content-Type': 'application/json',
+        Authorization: `Bearer ${accessToken}`,
+      },
+      body: JSON.stringify({
+        contentType,
+        contentLength: blob.size,
+        label,
+      }),
+    });
+
+    let presignData: { imageId?: string; uploadUrl?: string; message?: string } = {};
+    try {
+      presignData = await presignRes.json();
+    } catch {
+      // ignore
+    }
+    if (!presignRes.ok || !presignData.imageId || !presignData.uploadUrl) {
+      throw new Error(resolveImageErrorMessage(presignRes.status, presignData.message));
+    }
+
+    const putRes = await fetch(presignData.uploadUrl, {
+      method: 'PUT',
+      headers: { 'Content-Type': contentType },
+      body: blob,
+    });
+    if (!putRes.ok) {
+      throw new Error('画像の S3 アップロードに失敗しました。通信環境を確認して再度お試しください。');
+    }
+
+    const confirmRes = await fetch(
+      `${apiUrl}/images/${encodeURIComponent(presignData.imageId)}/confirm`,
+      {
+        method: 'POST',
+        headers: { Authorization: `Bearer ${accessToken}` },
+      }
+    );
+    let confirmData: { image?: LibraryImage; urlExpiresAt?: string; message?: string } = {};
+    try {
+      confirmData = await confirmRes.json();
+    } catch {
+      // ignore
+    }
+    if (!confirmRes.ok || !confirmData.image) {
+      throw new Error(resolveImageErrorMessage(confirmRes.status, confirmData.message));
+    }
+
+    const createdImage = confirmData.image;
+    setLibraryImages((prev) => [
+      createdImage,
+      ...prev.filter((img) => img.imageId !== createdImage.imageId),
+    ]);
+    return createdImage;
+  };
+
+  const deleteLibraryImage = async (imageId: string): Promise<void> => {
+    const accessToken = getLiffAccessToken();
+    if (!accessToken) {
+      throw new Error(resolveImageErrorMessage(401));
+    }
+    const response = await fetch(`${apiUrl}/images/${encodeURIComponent(imageId)}`, {
+      method: 'DELETE',
+      headers: { Authorization: `Bearer ${accessToken}` },
+    });
+    if (!response.ok && response.status !== 404) {
+      let data: { message?: string } = {};
+      try {
+        data = await response.json();
+      } catch {
+        // ignore
+      }
+      throw new Error(resolveImageErrorMessage(response.status, data.message));
+    }
+    setLibraryImages((prev) => prev.filter((img) => img.imageId !== imageId));
+    setPendingAddImageId((prev) => (prev === imageId ? null : prev));
   };
 
   const deleteItem = async (itemId: string) => {
@@ -605,15 +860,7 @@ const App: React.FC = () => {
   const submitFeedback = async (
     payload: FeedbackSubmitPayload
   ): Promise<FeedbackSubmitResult> => {
-    let accessToken: string | null = null;
-    try {
-      if (liff.isLoggedIn()) {
-        accessToken = liff.getAccessToken();
-      }
-    } catch {
-      // LIFF 未初期化（通常ブラウザ等）の場合はトークンなしで送信し、サーバーから 401 を返す
-      accessToken = null;
-    }
+    const accessToken = getLiffAccessToken();
 
     const headers: Record<string, string> = {
       'Content-Type': 'application/json',
@@ -693,6 +940,12 @@ const App: React.FC = () => {
               itemsBySheet={itemsBySheet}
               activeSheetId={activeSheetId}
               searchCoverageStatus={searchCoverageStatus}
+              pendingImage={pendingAddImage}
+              onOpenImagePicker={(draftText) => {
+                void loadImageLibrary(false);
+                setImagePickerTarget({ mode: 'add', draftText });
+              }}
+              onClearPendingImage={() => setPendingAddImageId(null)}
               onSearchActivate={loadOtherSheetsIfStale}
               onRetrySearchLoad={retrySearchLoad}
               onSelectSheet={setActiveSheetId}
@@ -709,8 +962,17 @@ const App: React.FC = () => {
               ) : (
                 <ShoppingList
                   items={activeItems}
+                  imagesById={imagesById}
                   onToggleDone={toggleDone}
                   onDeleteItem={deleteItem}
+                  onOpenImagePicker={(item) => {
+                    void loadImageLibrary(false);
+                    setImagePickerTarget({ mode: 'item', sheetId: activeSheetId, item });
+                  }}
+                  onOpenLightbox={(item) => {
+                    void loadImageLibrary(false);
+                    setLightboxTarget({ sheetId: activeSheetId, item });
+                  }}
                 />
               )}
             </div>
@@ -742,6 +1004,70 @@ const App: React.FC = () => {
         isLineLoggedIn={Boolean(lineUserId)}
         onSubmit={submitFeedback}
         onClose={() => setIsFeedbackOpen(false)}
+      />
+
+      <ImagePickerModal
+        isOpen={imagePickerTarget !== null}
+        isLineLoggedIn={Boolean(lineUserId)}
+        defaultLabel={
+          imagePickerTarget?.mode === 'add'
+            ? imagePickerTarget.draftText
+            : imagePickerTarget?.item.text ?? ''
+        }
+        currentImageId={
+          imagePickerTarget?.mode === 'add'
+            ? pendingAddImageId ?? undefined
+            : imagePickerTarget?.item.imageId
+        }
+        libraryImages={libraryImages}
+        isLoadingLibrary={isLoadingLibrary}
+        libraryError={libraryError}
+        onRefreshLibrary={() => void loadImageLibrary(true)}
+        onUploadImage={uploadImage}
+        onSelectImage={(imageId) => {
+          if (!imagePickerTarget) return;
+          if (imagePickerTarget.mode === 'add') {
+            setPendingAddImageId(imageId);
+          } else {
+            void updateItemImage(imagePickerTarget.item.itemId, imageId, imagePickerTarget.sheetId);
+          }
+        }}
+        onDetachImage={
+          imagePickerTarget?.mode === 'add'
+            ? () => setPendingAddImageId(null)
+            : imagePickerTarget?.mode === 'item'
+              ? () => {
+                  void updateItemImage(
+                    imagePickerTarget.item.itemId,
+                    null,
+                    imagePickerTarget.sheetId
+                  );
+                }
+              : undefined
+        }
+        onDeleteLibraryImage={deleteLibraryImage}
+        onClose={() => setImagePickerTarget(null)}
+      />
+
+      <ImageLightboxModal
+        isOpen={lightboxTarget !== null}
+        itemName={lightboxTarget?.item.text ?? ''}
+        image={
+          lightboxTarget?.item.imageId ? imagesById[lightboxTarget.item.imageId] ?? null : null
+        }
+        onChangeImage={() => {
+          if (!lightboxTarget) return;
+          const target = lightboxTarget;
+          setLightboxTarget(null);
+          setImagePickerTarget({ mode: 'item', sheetId: target.sheetId, item: target.item });
+        }}
+        onDetachImage={() => {
+          if (!lightboxTarget) return;
+          const target = lightboxTarget;
+          setLightboxTarget(null);
+          void updateItemImage(target.item.itemId, null, target.sheetId);
+        }}
+        onClose={() => setLightboxTarget(null)}
       />
     </div>
   );

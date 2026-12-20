@@ -28,6 +28,27 @@ export function applyOptimisticDelete(
 }
 
 /**
+ * 指定アイテムの添付画像（imageId）を非破壊で楽観的更新する。
+ */
+export function applyOptimisticImage(
+  items: readonly Item[] | null | undefined,
+  itemId: string,
+  imageId: string | null
+): Item[] {
+  if (!items || items.length === 0) {
+    return [];
+  }
+  return items.map((item) => {
+    if (item.itemId !== itemId) return item;
+    if (!imageId) {
+      const { imageId: _removed, ...rest } = item;
+      return rest;
+    }
+    return { ...item, imageId };
+  });
+}
+
+/**
  * サーバーから返却されたアイテムを非破壊で追加または上書きする。
  */
 export function upsertItem(
