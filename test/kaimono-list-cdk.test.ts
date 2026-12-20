@@ -167,4 +167,58 @@ describe('KaimonoListCdkStack', () => {
       },
     });
   });
+
+  test('画像添付用プライベート S3 バケット（180日ライフサイクル・CORS）と DynamoDB TTL・/images API が構成されていること', () => {
+    // DynamoDB TTL（expiresAt）が有効であること
+    template.hasResourceProperties('AWS::DynamoDB::Table', {
+      TableName: 'KaimonoList',
+      TimeToLiveSpecification: {
+        AttributeName: 'expiresAt',
+        Enabled: true,
+      },
+    });
+
+    // 画像用プライベート S3 バケット（パブリック全面ブロック + 180日ライフサイクル + PUT CORS）
+    template.hasResourceProperties('AWS::S3::Bucket', {
+      PublicAccessBlockConfiguration: {
+        BlockPublicAcls: true,
+        BlockPublicPolicy: true,
+        IgnorePublicAcls: true,
+        RestrictPublicBuckets: true,
+      },
+      LifecycleConfiguration: {
+        Rules: Match.arrayWith([
+          Match.objectLike({
+            Id: 'ExpireUploadedImagesAfter180Days',
+            Prefix: 'images/',
+            ExpirationInDays: 180,
+            Status: 'Enabled',
+          }),
+        ]),
+      },
+      CorsConfiguration: {
+        CorsRules: Match.arrayWith([
+          Match.objectLike({
+            AllowedMethods: Match.arrayWith(['PUT', 'GET']),
+            AllowedHeaders: ['Content-Type'],
+          }),
+        ]),
+      },
+    });
+
+    // Lambda が画像用 S3 バケット名を環境変数に持つこと
+    template.hasResourceProperties('AWS::Lambda::Function', {
+      FunctionName: 'KaimonoListApiHandler',
+      Environment: {
+        Variables: Match.objectLike({
+          IMAGES_BUCKET_NAME: Match.anyValue(),
+        }),
+      },
+    });
+
+    // API Gateway に /images, /images/upload-url, /images/{imageId}/confirm が定義されていること
+    template.hasResourceProperties('AWS::ApiGateway::Resource', { PathPart: 'images' });
+    template.hasResourceProperties('AWS::ApiGateway::Resource', { PathPart: 'upload-url' });
+    template.hasResourceProperties('AWS::ApiGateway::Resource', { PathPart: 'confirm' });
+  });
 });

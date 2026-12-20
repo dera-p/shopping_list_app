@@ -117,7 +117,48 @@ export class KaimonoListCdkStack extends cdk.Stack {
       partitionKey: { name: 'listId', type: dynamodb.AttributeType.STRING }, // パーティションキー
       sortKey: { name: 'itemId', type: dynamodb.AttributeType.STRING }, // ソートキー
       billingMode: dynamodb.BillingMode.PAY_PER_REQUEST, // オンデマンドキャパシティ (コスト効率が良い)
+      timeToLiveAttribute: 'expiresAt', // 画像ライブラリメタデータ（180日）等の自動削除用 TTL
       removalPolicy: cdk.RemovalPolicy.DESTROY, // スタック削除時にテーブルも削除 (開発用、本番ではRETAIN推奨)
+    });
+
+    // 6b. 商品画像添付用の専用プライベート S3 バケット（180日ライフサイクル自動削除・Public 禁止）
+    const imagesBucket = new s3.Bucket(this, 'ImagesBucket', {
+      bucketName: `kaimono-list-images-${cdk.Stack.of(this).account}`,
+      publicReadAccess: false,
+      blockPublicAccess: s3.BlockPublicAccess.BLOCK_ALL,
+      encryption: s3.BucketEncryption.S3_MANAGED,
+      enforceSSL: true,
+      removalPolicy: cdk.RemovalPolicy.RETAIN,
+      lifecycleRules: [
+        {
+          id: 'ExpireUploadedImagesAfter180Days',
+          prefix: 'images/',
+          expiration: cdk.Duration.days(180),
+          enabled: true,
+        },
+        {
+          id: 'AbortIncompleteMultipartUploads',
+          abortIncompleteMultipartUploadAfter: cdk.Duration.days(1),
+          enabled: true,
+        },
+      ],
+      cors: [
+        {
+          allowedMethods: [s3.HttpMethods.PUT, s3.HttpMethods.GET, s3.HttpMethods.HEAD],
+          allowedOrigins: [
+            `https://${distribution.distributionDomainName}`,
+            'http://localhost:5173',
+          ],
+          allowedHeaders: ['Content-Type'],
+          exposedHeaders: ['ETag'],
+          maxAge: 3600,
+        },
+      ],
+    });
+
+    new cdk.CfnOutput(this, 'ImagesBucketName', {
+      value: imagesBucket.bucketName,
+      description: 'The private S3 bucket name for attached shopping list images',
     });
 
     // 7. DynamoDBテーブル名をCDKの出力として表示
@@ -134,19 +175,22 @@ export class KaimonoListCdkStack extends cdk.Stack {
       runtime: lambda.Runtime.NODEJS_18_X, // Node.jsのランタイムバージョン
       environment: {
         TABLE_NAME: shoppingListTable.tableName, // 環境変数でDynamoDBテーブル名を渡す
+        IMAGES_BUCKET_NAME: imagesBucket.bucketName, // 画像保存用プライベートS3バケット名
         GITHUB_REPO: 'dera-p/shopping_list_app', // 改善提案Issueの作成先リポジトリ
         SSM_GITHUB_TOKEN_PARAM: '/kaimono-list/github-issue-token',
         SSM_ALLOWED_USERS_PARAM: '/kaimono-list/allowed-feedback-user-ids',
       },
-      bundling: { // esbuildの設定
-        externalModules: ['@aws-sdk'], // AWS SDKはLambdaランタイムに含まれるのでバンドルしない
+      bundling: { // esbuildの設定（@aws-sdk/s3-request-presigner 含め一貫バージョンでバンドル）
+        externalModules: [],
       },
-      memorySize: 128,
+      memorySize: 256,
       timeout: cdk.Duration.seconds(15),
     });
 
-    // 9. Lambda関数にDynamoDBへの読み書き権限と最小限のSSM読み取り権限を付与
+    // 9. Lambda関数にDynamoDB・画像S3（images/*限定）・最小限のSSM読み取り権限を付与
     shoppingListTable.grantReadWriteData(apiLambda);
+    imagesBucket.grantReadWrite(apiLambda, 'images/*');
+    imagesBucket.grantDelete(apiLambda, 'images/*');
     apiLambda.addToRolePolicy(
       new iam.PolicyStatement({
         effect: iam.Effect.ALLOW,
@@ -191,6 +235,23 @@ export class KaimonoListCdkStack extends cdk.Stack {
     const feedbackResource = api.root.addResource('feedback');
     feedbackResource.addMethod('OPTIONS', new apigw.LambdaIntegration(apiLambda));
     feedbackResource.addMethod('POST', new apigw.LambdaIntegration(apiLambda));
+
+    // /images（家族限定・180日保存の画像添付＆過去ライブラリ API）
+    const imagesResource = api.root.addResource('images');
+    imagesResource.addMethod('OPTIONS', new apigw.LambdaIntegration(apiLambda));
+    imagesResource.addMethod('GET', new apigw.LambdaIntegration(apiLambda));
+
+    const imagesUploadUrlResource = imagesResource.addResource('upload-url');
+    imagesUploadUrlResource.addMethod('OPTIONS', new apigw.LambdaIntegration(apiLambda));
+    imagesUploadUrlResource.addMethod('POST', new apigw.LambdaIntegration(apiLambda));
+
+    const imageIdResource = imagesResource.addResource('{imageId}');
+    imageIdResource.addMethod('OPTIONS', new apigw.LambdaIntegration(apiLambda));
+    imageIdResource.addMethod('DELETE', new apigw.LambdaIntegration(apiLambda));
+
+    const imageConfirmResource = imageIdResource.addResource('confirm');
+    imageConfirmResource.addMethod('OPTIONS', new apigw.LambdaIntegration(apiLambda));
+    imageConfirmResource.addMethod('POST', new apigw.LambdaIntegration(apiLambda));
 
 
     // 12. API GatewayのURLをCDKの出力として表示

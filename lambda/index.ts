@@ -3,6 +3,7 @@ import { DynamoDBDocumentClient, PutCommand, GetCommand, UpdateCommand, QueryCom
 import { APIGatewayProxyEvent, APIGatewayProxyResult } from 'aws-lambda';
 import { v4 as uuidv4 } from 'uuid'; // itemId生成用
 import { FEEDBACK_RATE_LIMIT_LIST_ID, handleFeedbackRequest } from './feedback.js';
+import { IMAGES_META_LIST_ID, handleImagesRequest, isValidImageId } from './images.js';
 
 const client = new DynamoDBClient({});
 const docClient = DynamoDBDocumentClient.from(client);
@@ -75,6 +76,14 @@ export const handler = async (event: APIGatewayProxyEvent): Promise<APIGatewayPr
             };
         }
 
+        // 画像ライブラリ・アップロード API（/images, /images/upload-url, /images/{imageId}, /images/{imageId}/confirm）
+        if (pathParts[0] === 'images') {
+            return await handleImagesRequest(event, pathParts, {
+                docClient,
+                tableName: TABLE_NAME,
+            });
+        }
+
         // パス構造: /lists (GET, POST)
         //            /lists/{listId} (GET, DELETE)
         //            /lists/{listId}/items (POST)
@@ -87,8 +96,8 @@ export const handler = async (event: APIGatewayProxyEvent): Promise<APIGatewayPr
             if (pathParts.length > 3 && pathParts[2] === 'items') {
                 itemId = pathParts[3];
             }
-            // 内部レート制限用の予約 listId への外部アクセスを遮断
-            if (listId === FEEDBACK_RATE_LIMIT_LIST_ID) {
+            // 内部予約 listId（レート制限・画像メタデータ）への無認証外部アクセスを遮断
+            if (listId === FEEDBACK_RATE_LIMIT_LIST_ID || listId === IMAGES_META_LIST_ID) {
                 return {
                     statusCode: 403,
                     headers: { 'Access-Control-Allow-Origin': '*' },
@@ -156,11 +165,24 @@ export const handler = async (event: APIGatewayProxyEvent): Promise<APIGatewayPr
             case 'POST':
                 if (listId && pathParts[2] === 'items' && !itemId) {
                     const body = JSON.parse(event.body || '{}');
-                    const newItem = {
+                    if (
+                        body.imageId !== undefined &&
+                        body.imageId !== null &&
+                        body.imageId !== '' &&
+                        !isValidImageId(body.imageId)
+                    ) {
+                        return {
+                            statusCode: 400,
+                            headers: { 'Access-Control-Allow-Origin': '*' },
+                            body: JSON.stringify({ message: 'Invalid imageId format' }),
+                        };
+                    }
+                    const newItem: Record<string, unknown> = {
                         listId,
                         itemId: uuidv4(), // 新しい項目IDを生成
                         text: body.text,
                         done: false,
+                        ...(isValidImageId(body.imageId) ? { imageId: body.imageId } : {}),
                         createdAt: new Date().toISOString(),
                         updatedAt: new Date().toISOString(),
                     };
@@ -188,33 +210,47 @@ export const handler = async (event: APIGatewayProxyEvent): Promise<APIGatewayPr
             case 'PUT':
                 if (listId && itemId) {
                     const body = JSON.parse(event.body || '{}');
-                    const updateExpressionParts: string[] = [];
+                    const setParts: string[] = [];
+                    const removeParts: string[] = [];
                     const expressionAttributeNames: { [key: string]: string } = {
                         '#U': 'updatedAt',
                     };
                     const expressionAttributeValues: { [key: string]: any } = {};
 
                     if (body.text !== undefined) {
-                        updateExpressionParts.push('#T = :text');
+                        setParts.push('#T = :text');
                         expressionAttributeValues[':text'] = body.text;
                         expressionAttributeNames['#T'] = 'text';
                     }
                     if (body.done !== undefined) {
-                        updateExpressionParts.push('#D = :done');
+                        setParts.push('#D = :done');
                         expressionAttributeValues[':done'] = body.done;
                         expressionAttributeNames['#D'] = 'done';
                     }
+                    if (body.imageId !== undefined) {
+                        if (body.imageId === null || body.imageId === '') {
+                            removeParts.push('#I');
+                            expressionAttributeNames['#I'] = 'imageId';
+                        } else if (isValidImageId(body.imageId)) {
+                            setParts.push('#I = :imageId');
+                            expressionAttributeNames['#I'] = 'imageId';
+                            expressionAttributeValues[':imageId'] = body.imageId;
+                        } else {
+                            return {
+                                statusCode: 400,
+                                headers: { 'Access-Control-Allow-Origin': '*' },
+                                body: JSON.stringify({ message: 'Invalid imageId format' }),
+                            };
+                        }
+                    }
 
-                    updateExpressionParts.push('#U = :updatedAt');
+                    setParts.push('#U = :updatedAt');
                     expressionAttributeValues[':updatedAt'] = new Date().toISOString();
 
-                    if (updateExpressionParts.length === 0) {
-                        return {
-                            statusCode: 400,
-                            headers: { 'Access-Control-Allow-Origin': '*' },
-                            body: JSON.stringify({ message: 'No update parameters provided' }),
-                        };
-                    }
+                    const updateExpression = [
+                        `SET ${setParts.join(', ')}`,
+                        ...(removeParts.length > 0 ? [`REMOVE ${removeParts.join(', ')}`] : []),
+                    ].join(' ');
 
                     // デフォルトシート（__sheets__/myFamilyList）の初回 Upsert を除き、存在しないキーへの更新で削除済み項目が復活するのを防ぐ
                     const allowUpsert = listId === '__sheets__' && itemId === 'myFamilyList';
@@ -222,7 +258,7 @@ export const handler = async (event: APIGatewayProxyEvent): Promise<APIGatewayPr
                     const command = new UpdateCommand({
                         TableName: TABLE_NAME,
                         Key: { listId, itemId },
-                        UpdateExpression: 'SET ' + updateExpressionParts.join(', '),
+                        UpdateExpression: updateExpression,
                         ExpressionAttributeNames: expressionAttributeNames,
                         ExpressionAttributeValues: expressionAttributeValues,
                         ...(!allowUpsert

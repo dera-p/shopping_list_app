@@ -1,7 +1,20 @@
 import { createHash } from 'node:crypto';
-import { SSMClient, GetParameterCommand } from '@aws-sdk/client-ssm';
+import type { SSMClient } from '@aws-sdk/client-ssm';
 import { DynamoDBDocumentClient, UpdateCommand } from '@aws-sdk/lib-dynamodb';
 import type { APIGatewayProxyEvent, APIGatewayProxyResult } from 'aws-lambda';
+import {
+  DEFAULT_SSM_ALLOWED_USERS_PARAM,
+  defaultSsmClient,
+  extractBearerToken,
+  getSsmParameterValue,
+  parseAllowedUserIds,
+  parseAllowedUserIdsDetailed,
+  resetAuthCacheForTest,
+  verifyLineAccessToken,
+} from './auth.js';
+
+export type { ParsedAllowedUserIds } from './auth.js';
+export { extractBearerToken, parseAllowedUserIds, parseAllowedUserIdsDetailed };
 
 export type FeedbackCategory = 'feature' | 'usability' | 'bug';
 
@@ -13,12 +26,7 @@ export const RATE_LIMIT_DAILY_MAX = 10;
 
 const DEFAULT_GITHUB_REPO = 'dera-p/shopping_list_app';
 const DEFAULT_SSM_GITHUB_TOKEN_PARAM = '/kaimono-list/github-issue-token';
-const DEFAULT_SSM_ALLOWED_USERS_PARAM = '/kaimono-list/allowed-feedback-user-ids';
-const LINE_PROFILE_API_URL = 'https://api.line.me/v2/profile';
-const SSM_CACHE_TTL_MS = 60 * 1000;
-const LINE_API_TIMEOUT_MS = 5000;
 const GITHUB_API_TIMEOUT_MS = 8000;
-const LINE_USER_ID_PATTERN = /^U[0-9a-fA-F]{32}$/;
 
 const CATEGORY_META: Record<FeedbackCategory, { labelJa: string; githubLabel: string }> = {
   feature: { labelJa: '機能追加', githubLabel: 'enhancement' },
@@ -30,14 +38,6 @@ const CORS_HEADERS = {
   'Access-Control-Allow-Origin': '*',
   'Content-Type': 'application/json',
 };
-
-interface CachedParam {
-  value: string;
-  expiresAt: number;
-}
-
-const ssmCache = new Map<string, CachedParam>();
-const defaultSsmClient = new SSMClient({});
 
 export interface FeedbackDependencies {
   docClient: DynamoDBDocumentClient;
@@ -57,47 +57,7 @@ export interface ValidatedFeedbackInput {
 }
 
 export function resetFeedbackCacheForTest(): void {
-  ssmCache.clear();
-}
-
-export interface ParsedAllowedUserIds {
-  validIds: Set<string>;
-  invalidIndices: number[];
-}
-
-/**
- * 許可ユーザー一覧文字列（"U111...,U222..." または "名前:U111...,名前2：U222..."）を解析し、
- * 有効な LINE ユーザー ID 集合と不正形式エントリのインデックス一覧を返す
- */
-export function parseAllowedUserIdsDetailed(raw: string): ParsedAllowedUserIds {
-  const validIds = new Set<string>();
-  const invalidIndices: number[] = [];
-
-  const tokens = raw.split(',');
-  for (let i = 0; i < tokens.length; i += 1) {
-    const trimmed = tokens[i].trim();
-    if (!trimmed) continue;
-
-    // 半角コロン ":" と全角コロン "：" の両方に対応（ラベル内にコロンがあっても末尾区切りを優先）
-    const colonIdx = Math.max(trimmed.lastIndexOf(':'), trimmed.lastIndexOf('：'));
-    const id = (colonIdx >= 0 ? trimmed.slice(colonIdx + 1) : trimmed).trim();
-
-    if (LINE_USER_ID_PATTERN.test(id)) {
-      validIds.add(id);
-    } else {
-      invalidIndices.push(i);
-    }
-  }
-
-  return { validIds, invalidIndices };
-}
-
-/**
- * 許可ユーザー一覧文字列（"U111...,U222..." または "名前:U111...,名前2：U222..."）から
- * 有効な LINE ユーザー ID 集合を抽出する
- */
-export function parseAllowedUserIds(raw: string): Set<string> {
-  return parseAllowedUserIdsDetailed(raw).validIds;
+  resetAuthCacheForTest();
 }
 
 /**
@@ -204,37 +164,6 @@ export function formatJstDate(nowMs: number): { dayKey: string; display: string 
  */
 export function hashUserIdForRateLimit(lineUserId: string): string {
   return createHash('sha256').update(lineUserId).digest('hex');
-}
-
-async function getSsmParameterValue(
-  ssmClient: Pick<SSMClient, 'send'>,
-  paramName: string,
-  nowMs: number
-): Promise<string | null> {
-  const cached = ssmCache.get(paramName);
-  if (cached && cached.expiresAt > nowMs) {
-    return cached.value;
-  }
-
-  try {
-    const res = await ssmClient.send(
-      new GetParameterCommand({
-        Name: paramName,
-        WithDecryption: true,
-      })
-    );
-    const value = res.Parameter?.Value?.trim() || '';
-    if (!value) {
-      return null;
-    }
-    ssmCache.set(paramName, { value, expiresAt: nowMs + SSM_CACHE_TTL_MS });
-    return value;
-  } catch (err: any) {
-    if (err?.name === 'ParameterNotFound') {
-      return null;
-    }
-    throw err;
-  }
 }
 
 /**
@@ -358,83 +287,6 @@ export function buildGitHubIssuePayload(
     ].join('\n'),
     labels: ['from-app', meta.githubLabel],
   };
-}
-
-/**
- * Authorization ヘッダーから Bearer トークンを大文字小文字区別せず抽出する
- */
-export function extractBearerToken(
-  headers?: Record<string, string | undefined> | null
-): string | null {
-  if (!headers) return null;
-  const entry = Object.entries(headers).find(([key]) => key.toLowerCase() === 'authorization');
-  const raw = entry?.[1]?.trim();
-  if (!raw) return null;
-  const match = /^Bearer\s+(\S+)$/i.exec(raw);
-  return match ? match[1] : null;
-}
-
-type LineVerifyResult =
-  | { ok: true; userId: string }
-  | { ok: false; statusCode: 401 | 502; message: string };
-
-/**
- * LIFF アクセストークンを LINE 公式 Profile API でサーバー側検証し、改ざん不可能な userId を取得する
- */
-async function verifyLineAccessToken(
-  accessToken: string,
-  fetchFn: typeof fetch
-): Promise<LineVerifyResult> {
-  const controller = new AbortController();
-  const timeoutId = setTimeout(() => controller.abort(), LINE_API_TIMEOUT_MS);
-  try {
-    const response = await fetchFn(LINE_PROFILE_API_URL, {
-      method: 'GET',
-      headers: {
-        Authorization: `Bearer ${accessToken}`,
-        Accept: 'application/json',
-      },
-      signal: controller.signal,
-    });
-
-    if (response.status === 401 || response.status === 403) {
-      return {
-        ok: false,
-        statusCode: 401,
-        message: 'LINE ログイン状態を確認できませんでした。LINE アプリから開き直してお試しください。',
-      };
-    }
-
-    if (!response.ok) {
-      console.error(`LINE Profile API failed with status ${response.status}`);
-      return {
-        ok: false,
-        statusCode: 502,
-        message: 'LINE 認証の確認に失敗しました。時間をおいて再度お試しください。',
-      };
-    }
-
-    const data = (await response.json()) as { userId?: unknown };
-    const userId = typeof data?.userId === 'string' ? data.userId.trim() : '';
-    if (!userId) {
-      return {
-        ok: false,
-        statusCode: 401,
-        message: 'LINE ログイン状態を確認できませんでした。LINE アプリから開き直してお試しください。',
-      };
-    }
-
-    return { ok: true, userId };
-  } catch (err) {
-    console.error('LINE Profile API request threw an error:', (err as Error)?.name || 'Unknown');
-    return {
-      ok: false,
-      statusCode: 502,
-      message: 'LINE 認証の確認に失敗しました。時間をおいて再度お試しください。',
-    };
-  } finally {
-    clearTimeout(timeoutId);
-  }
 }
 
 /**
