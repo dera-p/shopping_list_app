@@ -18,6 +18,7 @@ const LINE_PROFILE_API_URL = 'https://api.line.me/v2/profile';
 const SSM_CACHE_TTL_MS = 60 * 1000;
 const LINE_API_TIMEOUT_MS = 5000;
 const GITHUB_API_TIMEOUT_MS = 8000;
+const LINE_USER_ID_PATTERN = /^U[0-9a-fA-F]{32}$/;
 
 const CATEGORY_META: Record<FeedbackCategory, { labelJa: string; githubLabel: string }> = {
   feature: { labelJa: '機能追加', githubLabel: 'enhancement' },
@@ -59,21 +60,44 @@ export function resetFeedbackCacheForTest(): void {
   ssmCache.clear();
 }
 
+export interface ParsedAllowedUserIds {
+  validIds: Set<string>;
+  invalidIndices: number[];
+}
+
 /**
- * 許可ユーザー一覧文字列（"U111,U222" または "名前:U111,名前2:U222"）から ID 集合を抽出する
+ * 許可ユーザー一覧文字列（"U111...,U222..." または "名前:U111...,名前2：U222..."）を解析し、
+ * 有効な LINE ユーザー ID 集合と不正形式エントリのインデックス一覧を返す
  */
-export function parseAllowedUserIds(raw: string): Set<string> {
-  const result = new Set<string>();
-  for (const token of raw.split(',')) {
-    const trimmed = token.trim();
+export function parseAllowedUserIdsDetailed(raw: string): ParsedAllowedUserIds {
+  const validIds = new Set<string>();
+  const invalidIndices: number[] = [];
+
+  const tokens = raw.split(',');
+  for (let i = 0; i < tokens.length; i += 1) {
+    const trimmed = tokens[i].trim();
     if (!trimmed) continue;
-    const colonIdx = trimmed.indexOf(':');
+
+    // 半角コロン ":" と全角コロン "：" の両方に対応（ラベル内にコロンがあっても末尾区切りを優先）
+    const colonIdx = Math.max(trimmed.lastIndexOf(':'), trimmed.lastIndexOf('：'));
     const id = (colonIdx >= 0 ? trimmed.slice(colonIdx + 1) : trimmed).trim();
-    if (id) {
-      result.add(id);
+
+    if (LINE_USER_ID_PATTERN.test(id)) {
+      validIds.add(id);
+    } else {
+      invalidIndices.push(i);
     }
   }
-  return result;
+
+  return { validIds, invalidIndices };
+}
+
+/**
+ * 許可ユーザー一覧文字列（"U111...,U222..." または "名前:U111...,名前2：U222..."）から
+ * 有効な LINE ユーザー ID 集合を抽出する
+ */
+export function parseAllowedUserIds(raw: string): Set<string> {
+  return parseAllowedUserIdsDetailed(raw).validIds;
 }
 
 /**
@@ -484,7 +508,12 @@ export async function handleFeedbackRequest(
 
   // 5. 家族限定認可（検証済み userId のみを許可リストと照合）
   const lineUserId = verified.userId;
-  const allowedUsers = parseAllowedUserIds(allowedUsersRaw);
+  const { validIds: allowedUsers, invalidIndices } = parseAllowedUserIdsDetailed(allowedUsersRaw);
+  if (invalidIndices.length > 0) {
+    console.warn(
+      `Invalid allowed-feedback-user-ids entries detected: count=${invalidIndices.length}, validCount=${allowedUsers.size}, indices=[${invalidIndices.join(',')}]`
+    );
+  }
   if (!allowedUsers.has(lineUserId)) {
     return {
       statusCode: 403,

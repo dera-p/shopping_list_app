@@ -14,6 +14,7 @@ import {
   handleFeedbackRequest,
   hashUserIdForRateLimit,
   parseAllowedUserIds,
+  parseAllowedUserIdsDetailed,
   resetFeedbackCacheForTest,
   validateFeedbackPayload,
 } from '../lambda/feedback.js';
@@ -43,13 +44,23 @@ describe('feedback バリデーション・ユーティリティ', () => {
     expect(extractBearerToken({})).toBeNull();
   });
 
-  test('parseAllowedUserIds がプレーン形式と 名前:ID 形式の両方を解釈できること', () => {
+  test('parseAllowedUserIds がプレーン形式・半角コロン形式・全角コロン形式を解釈できること', () => {
     const ids = parseAllowedUserIds(
-      '自分:U11111111111111111111111111111111, U22222222222222222222222222222222 , '
+      '自分:U11111111111111111111111111111111, 家族：U22222222222222222222222222222222, 家族:母:U33333333333333333333333333333333, U44444444444444444444444444444444 , '
     );
     expect(ids.has('U11111111111111111111111111111111')).toBe(true);
     expect(ids.has('U22222222222222222222222222222222')).toBe(true);
-    expect(ids.size).toBe(2);
+    expect(ids.has('U33333333333333333333333333333333')).toBe(true);
+    expect(ids.has('U44444444444444444444444444444444')).toBe(true);
+    expect(ids.size).toBe(4);
+  });
+
+  test('parseAllowedUserIdsDetailed が不正形式エントリのインデックスを検知し有効な ID のみ抽出すること', () => {
+    const parsed = parseAllowedUserIdsDetailed(
+      '文字化け・U11111111111111111111111111111111, 自分:, U22222222222222222222222222222222, U12345, '
+    );
+    expect(Array.from(parsed.validIds)).toEqual(['U22222222222222222222222222222222']);
+    expect(parsed.invalidIndices).toEqual([0, 1, 3]);
   });
 
   test('validateFeedbackPayload がタイトル省略時に本文先頭から自動タイトルを生成すること', () => {
@@ -270,6 +281,83 @@ describe('handleFeedbackRequest（LIFF トークン検証・認可・レート�
     expect(res.statusCode).toBe(403);
     expect(fetchFn).toHaveBeenCalledTimes(1);
     expect(docSend).not.toHaveBeenCalled();
+  });
+
+  test('SSM 許可ユーザー一覧に不正形式エントリがある場合は生の ID を露出せずに警告ログを出力すること', async () => {
+    const docSend = jest.fn();
+    const fetchFn = jest.fn().mockResolvedValueOnce({
+      ok: true,
+      status: 200,
+      json: async () => ({ userId: ALLOWED_ID }),
+    });
+    const brokenEntry = `閾ｪ蛻・${ALLOWED_ID}`;
+    const ssmClient = createMockSsm({
+      '/kaimono-list/allowed-feedback-user-ids': brokenEntry,
+      '/kaimono-list/github-issue-token': 'github_pat_dummy',
+    });
+    const warnSpy = jest.spyOn(console, 'warn').mockImplementation(() => {});
+
+    const res = await handleFeedbackRequest(
+      createFeedbackEvent(
+        { category: 'feature', description: '文字化け設定時の確認' },
+        { Authorization: `Bearer ${VALID_TOKEN}` }
+      ),
+      {
+        docClient: { send: docSend } as unknown as DynamoDBDocumentClient,
+        tableName: 'KaimonoList',
+        ssmClient: ssmClient as never,
+        fetchFn: fetchFn as never,
+        nowFn: () => FIXED_NOW,
+      }
+    );
+
+    expect(res.statusCode).toBe(403);
+    expect(warnSpy).toHaveBeenCalledTimes(1);
+    const warnMessage = warnSpy.mock.calls[0].join(' ');
+    expect(warnMessage).toContain('count=1');
+    expect(warnMessage).toContain('validCount=0');
+    expect(warnMessage).toContain('indices=[0]');
+    expect(warnMessage).not.toContain(ALLOWED_ID);
+    expect(warnMessage).not.toContain('閾ｪ蛻');
+  });
+
+  test('SSM 許可ユーザー一覧が全角コロン区切りでも正常に認可して GitHub Issue を作成できること', async () => {
+    const docSend = jest.fn().mockResolvedValue({});
+    const fetchFn = jest
+      .fn()
+      .mockResolvedValueOnce({
+        ok: true,
+        status: 200,
+        json: async () => ({ userId: ALLOWED_ID }),
+      })
+      .mockResolvedValueOnce({
+        ok: true,
+        status: 201,
+        json: async () => ({ number: 100 }),
+      });
+    const ssmClient = createMockSsm({
+      '/kaimono-list/allowed-feedback-user-ids': `家族：${ALLOWED_ID}`,
+      '/kaimono-list/github-issue-token': 'github_pat_dummy',
+    });
+    const warnSpy = jest.spyOn(console, 'warn').mockImplementation(() => {});
+
+    const res = await handleFeedbackRequest(
+      createFeedbackEvent(
+        { category: 'usability', description: '全角コロン区切り設定での送信確認' },
+        { Authorization: `Bearer ${VALID_TOKEN}` }
+      ),
+      {
+        docClient: { send: docSend } as unknown as DynamoDBDocumentClient,
+        tableName: 'KaimonoList',
+        ssmClient: ssmClient as never,
+        fetchFn: fetchFn as never,
+        nowFn: () => FIXED_NOW,
+      }
+    );
+
+    expect(res.statusCode).toBe(201);
+    expect(JSON.parse(res.body)).toMatchObject({ issueNumber: 100 });
+    expect(warnSpy).not.toHaveBeenCalled();
   });
 
   test('検証済み許可ユーザーからの正常投稿でハッシュ化キーにレート制限記録し GitHub Issue を作成すること', async () => {
