@@ -22,6 +22,7 @@ import {
   applyOptimisticToggle,
   upsertItem,
 } from './utils/optimisticItems';
+import { isSheetCacheStale } from './utils/searchItems';
 
 import liff from '@line/liff';
 
@@ -57,6 +58,7 @@ const App: React.FC = () => {
   const [liffError, setLiffError] = useState<string>('');
   const [swipeOffsetX, setSwipeOffsetX] = useState<number>(0);
   const [isFeedbackOpen, setIsFeedbackOpen] = useState<boolean>(false);
+  const [isLoadingOtherSheets, setIsLoadingOtherSheets] = useState<boolean>(false);
 
   const touchStartRef = useRef<{ x: number; y: number } | null>(null);
   const sheetsRequestSeqRef = useRef<number>(0);
@@ -66,6 +68,8 @@ const App: React.FC = () => {
   const pendingMutationsBySheetRef = useRef<Record<string, number>>({});
   const resyncNeededBySheetRef = useRef<Record<string, boolean>>({});
   const loadedSheetsRef = useRef<Record<string, boolean>>({});
+  const sheetLoadedAtRef = useRef<Record<string, number>>({});
+  const inFlightOtherSheetLoadsRef = useRef<Set<string>>(new Set());
 
   useEffect(() => {
     // LIFF 初期化
@@ -133,6 +137,7 @@ const App: React.FC = () => {
           return;
         }
         loadedSheetsRef.current[sheetId] = true;
+        sheetLoadedAtRef.current[sheetId] = Date.now();
         setItemsBySheet((prev) => ({
           ...prev,
           [sheetId]: loadedItems,
@@ -200,6 +205,36 @@ const App: React.FC = () => {
       document.removeEventListener('visibilitychange', handleVisibilityChange);
     };
   }, [activeSheetId, loadSheets, loadItems]);
+
+  // 検索欄フォーカス・入力時に未読込またはキャッシュ期限切れの他シートのみ省エネ取得する
+  const loadOtherSheetsIfStale = useCallback(() => {
+    const nowMs = Date.now();
+    const staleSheets = sheets.filter(
+      (sheet) =>
+        sheet.id !== activeSheetId &&
+        isSheetCacheStale(sheetLoadedAtRef.current[sheet.id], nowMs) &&
+        (pendingMutationsBySheetRef.current[sheet.id] ?? 0) === 0 &&
+        !inFlightOtherSheetLoadsRef.current.has(sheet.id)
+    );
+
+    if (staleSheets.length === 0) {
+      return;
+    }
+
+    for (const sheet of staleSheets) {
+      inFlightOtherSheetLoadsRef.current.add(sheet.id);
+    }
+    setIsLoadingOtherSheets(true);
+
+    void Promise.allSettled(
+      staleSheets.map((sheet) =>
+        loadItems(sheet.id).finally(() => {
+          inFlightOtherSheetLoadsRef.current.delete(sheet.id);
+          setIsLoadingOtherSheets(inFlightOtherSheetLoadsRef.current.size > 0);
+        })
+      )
+    );
+  }, [sheets, activeSheetId, loadItems]);
 
   const activeItems = itemsBySheet[activeSheetId] ?? [];
 
@@ -305,8 +340,8 @@ const App: React.FC = () => {
     });
   };
 
-  const toggleDone = async (itemId: string, done: boolean) => {
-    const targetSheetId = activeSheetId;
+  const toggleDone = async (itemId: string, done: boolean, sheetIdOverride?: string) => {
+    const targetSheetId = sheetIdOverride ?? activeSheetId;
     const mutationKey = `${targetSheetId}:${itemId}`;
     const reqSeq = (itemMutationSeqRef.current[mutationKey] ?? 0) + 1;
     itemMutationSeqRef.current[mutationKey] = reqSeq;
@@ -363,6 +398,7 @@ const App: React.FC = () => {
       await loadSheets();
       if (created.itemId) {
         loadedSheetsRef.current[created.itemId] = true;
+        sheetLoadedAtRef.current[created.itemId] = Date.now();
         setItemsBySheet((prev) => ({ ...prev, [created.itemId]: [] }));
         setActiveSheetId(created.itemId);
       }
@@ -435,8 +471,13 @@ const App: React.FC = () => {
       );
       if (!response.ok) throw new Error('Failed to delete sheet.');
 
+      // 進行中の検索用プリフェッチ等が削除済みシートを復活させないよう世代番号を進める
+      itemsRequestSeqRef.current[sheetId] = (itemsRequestSeqRef.current[sheetId] ?? 0) + 1;
       delete loadedSheetsRef.current[sheetId];
+      delete sheetLoadedAtRef.current[sheetId];
       delete resyncNeededBySheetRef.current[sheetId];
+      inFlightOtherSheetLoadsRef.current.delete(sheetId);
+      setIsLoadingOtherSheets(inFlightOtherSheetLoadsRef.current.size > 0);
       setItemsBySheet((prev) => {
         const next = { ...prev };
         delete next[sheetId];
@@ -583,7 +624,18 @@ const App: React.FC = () => {
             }}
             className="space-y-6 transition-transform duration-150 ease-out"
           >
-            <AddItemForm onAddItem={addItem} />
+            <AddItemForm
+              onAddItem={addItem}
+              sheets={sheets}
+              itemsBySheet={itemsBySheet}
+              activeSheetId={activeSheetId}
+              isLoadingOtherSheets={isLoadingOtherSheets}
+              onSearchActivate={loadOtherSheetsIfStale}
+              onSelectSheet={setActiveSheetId}
+              onRestoreItem={(sheetId, itemId) => {
+                void toggleDone(itemId, false, sheetId);
+              }}
+            />
 
             <div className="mt-6 min-h-[10rem]">
               {activeItems.length === 0 ? (
