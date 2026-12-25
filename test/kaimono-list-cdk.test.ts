@@ -221,4 +221,42 @@ describe('KaimonoListCdkStack', () => {
     template.hasResourceProperties('AWS::ApiGateway::Resource', { PathPart: 'upload-url' });
     template.hasResourceProperties('AWS::ApiGateway::Resource', { PathPart: 'confirm' });
   });
+
+  test('LINE まとめ通知用の EventBridge 3分ルールと SSM LINE トークン読み取り権限が構成されていること', () => {
+    template.hasResourceProperties('AWS::Events::Rule', {
+      Name: 'KaimonoListLineNotificationFlush',
+      ScheduleExpression: 'rate(3 minutes)',
+      State: 'ENABLED',
+    });
+
+    template.hasResourceProperties('AWS::Lambda::Function', {
+      FunctionName: 'KaimonoListApiHandler',
+      Environment: {
+        Variables: Match.objectLike({
+          SSM_LINE_TOKEN_PARAM: '/kaimono-list/line-channel-access-token',
+          APP_URL: Match.anyValue(),
+        }),
+      },
+    });
+
+    template.hasResourceProperties('AWS::IAM::Policy', {
+      PolicyDocument: {
+        Statement: Match.arrayWith([
+          Match.objectLike({
+            Action: 'ssm:GetParameter',
+            Effect: 'Allow',
+            Resource: Match.arrayWith([
+              Match.objectLike({
+                'Fn::Join': Match.arrayWith([
+                  Match.arrayWith([
+                    Match.stringLikeRegexp(':parameter/kaimono-list/line-channel-access-token$'),
+                  ]),
+                ]),
+              }),
+            ]),
+          }),
+        ]),
+      },
+    });
+  });
 });

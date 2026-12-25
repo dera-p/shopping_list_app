@@ -8,6 +8,8 @@ import * as dynamodb from 'aws-cdk-lib/aws-dynamodb';
 import * as lambda from 'aws-cdk-lib/aws-lambda';
 import * as apigw from 'aws-cdk-lib/aws-apigateway';
 import * as iam from 'aws-cdk-lib/aws-iam';
+import * as events from 'aws-cdk-lib/aws-events';
+import * as targets from 'aws-cdk-lib/aws-events-targets';
 import { NodejsFunction } from 'aws-cdk-lib/aws-lambda-nodejs'
 
 
@@ -176,9 +178,11 @@ export class KaimonoListCdkStack extends cdk.Stack {
       environment: {
         TABLE_NAME: shoppingListTable.tableName, // 環境変数でDynamoDBテーブル名を渡す
         IMAGES_BUCKET_NAME: imagesBucket.bucketName, // 画像保存用プライベートS3バケット名
+        APP_URL: `https://${distribution.distributionDomainName}`, // LINE 通知文面に載せるアプリ URL
         GITHUB_REPO: 'dera-p/shopping_list_app', // 改善提案Issueの作成先リポジトリ
         SSM_GITHUB_TOKEN_PARAM: '/kaimono-list/github-issue-token',
         SSM_ALLOWED_USERS_PARAM: '/kaimono-list/allowed-feedback-user-ids',
+        SSM_LINE_TOKEN_PARAM: '/kaimono-list/line-channel-access-token',
       },
       bundling: { // esbuildの設定（@aws-sdk/s3-request-presigner 含め一貫バージョンでバンドル）
         externalModules: [],
@@ -198,7 +202,23 @@ export class KaimonoListCdkStack extends cdk.Stack {
         resources: [
           `arn:aws:ssm:${cdk.Stack.of(this).region}:${cdk.Stack.of(this).account}:parameter/kaimono-list/github-issue-token`,
           `arn:aws:ssm:${cdk.Stack.of(this).region}:${cdk.Stack.of(this).account}:parameter/kaimono-list/allowed-feedback-user-ids`,
+          `arn:aws:ssm:${cdk.Stack.of(this).region}:${cdk.Stack.of(this).account}:parameter/kaimono-list/line-channel-access-token`,
         ],
+      })
+    );
+
+    // 9b. 3分おきに通知キューをまとめて LINE 送信する EventBridge スケジュールルール
+    const notificationScheduleRule = new events.Rule(this, 'LineNotificationScheduleRule', {
+      ruleName: 'KaimonoListLineNotificationFlush',
+      description: 'Periodically flush batched shopping list LINE notifications',
+      schedule: events.Schedule.rate(cdk.Duration.minutes(3)),
+    });
+    notificationScheduleRule.addTarget(
+      new targets.LambdaFunction(apiLambda, {
+        event: events.RuleTargetInput.fromObject({
+          source: 'kaimono-list.notifications',
+          action: 'flush',
+        }),
       })
     );
 
