@@ -4,6 +4,15 @@ import { APIGatewayProxyEvent, APIGatewayProxyResult } from 'aws-lambda';
 import { v4 as uuidv4 } from 'uuid'; // itemId生成用
 import { FEEDBACK_RATE_LIMIT_LIST_ID, handleFeedbackRequest } from './feedback.js';
 import { IMAGES_META_LIST_ID, handleImagesRequest, isValidImageId } from './images.js';
+import {
+    NOTIFY_QUEUE_LIST_ID,
+    NOTIFY_STATE_LIST_ID,
+    ScheduledNotificationEvent,
+    enqueueItemNotificationBestEffort,
+    flushNotificationQueue,
+    isScheduledNotificationEvent,
+} from './notifications.js';
+import { extractBearerToken } from './auth.js';
 
 const client = new DynamoDBClient({});
 const docClient = DynamoDBDocumentClient.from(client);
@@ -25,7 +34,23 @@ function redactSensitiveHeaders(
     return sanitized;
 }
 
-export const handler = async (event: APIGatewayProxyEvent): Promise<APIGatewayProxyResult> => {
+export const handler = async (
+    event: APIGatewayProxyEvent | ScheduledNotificationEvent
+): Promise<APIGatewayProxyResult> => {
+    // EventBridge 定期起動による LINE まとめ通知フラッシュ
+    if (isScheduledNotificationEvent(event)) {
+        const result = await flushNotificationQueue({
+            docClient,
+            tableName: TABLE_NAME,
+        });
+        console.log('Notification flush result:', JSON.stringify(result));
+        return {
+            statusCode: 200,
+            headers: { 'Content-Type': 'application/json' },
+            body: JSON.stringify(result),
+        };
+    }
+
     const sanitizedHeaders = redactSensitiveHeaders(event.headers);
     console.log("Received request:", JSON.stringify({
         path: event.path,
@@ -96,8 +121,13 @@ export const handler = async (event: APIGatewayProxyEvent): Promise<APIGatewayPr
             if (pathParts.length > 3 && pathParts[2] === 'items') {
                 itemId = pathParts[3];
             }
-            // 内部予約 listId（レート制限・画像メタデータ）への無認証外部アクセスを遮断
-            if (listId === FEEDBACK_RATE_LIMIT_LIST_ID || listId === IMAGES_META_LIST_ID) {
+            // 内部予約 listId（レート制限・画像メタデータ・通知キュー/状態）への無認証外部アクセスを遮断
+            if (
+                listId === FEEDBACK_RATE_LIMIT_LIST_ID ||
+                listId === IMAGES_META_LIST_ID ||
+                listId === NOTIFY_QUEUE_LIST_ID ||
+                listId === NOTIFY_STATE_LIST_ID
+            ) {
                 return {
                     statusCode: 403,
                     headers: { 'Access-Control-Allow-Origin': '*' },
@@ -191,6 +221,16 @@ export const handler = async (event: APIGatewayProxyEvent): Promise<APIGatewayPr
                         Item: newItem,
                     });
                     await docClient.send(command);
+
+                    // 家族認証付きの新規アイテム追加は LINE まとめ通知キューへ登録（ベストエフォート）
+                    await enqueueItemNotificationBestEffort(event, {
+                        docClient,
+                        tableName: TABLE_NAME,
+                        sheetId: listId,
+                        targetItemId: String(newItem.itemId),
+                        action: 'added',
+                    });
+
                     return {
                         statusCode: 201,
                         headers: { 'Access-Control-Allow-Origin': '*' },
@@ -252,6 +292,26 @@ export const handler = async (event: APIGatewayProxyEvent): Promise<APIGatewayPr
                         ...(removeParts.length > 0 ? [`REMOVE ${removeParts.join(', ')}`] : []),
                     ].join(' ');
 
+                    // 購入済み（done=true）から未購入（done=false）への復活かを判定するため事前状態を確認
+                    let wasPreviouslyDone = false;
+                    if (
+                        listId !== '__sheets__' &&
+                        body.done === false &&
+                        extractBearerToken(event.headers)
+                    ) {
+                        try {
+                            const prevRes = await docClient.send(
+                                new GetCommand({
+                                    TableName: TABLE_NAME,
+                                    Key: { listId, itemId },
+                                })
+                            );
+                            wasPreviouslyDone = prevRes.Item?.done === true;
+                        } catch {
+                            wasPreviouslyDone = false;
+                        }
+                    }
+
                     // デフォルトシート（__sheets__/myFamilyList）の初回 Upsert を除き、存在しないキーへの更新で削除済み項目が復活するのを防ぐ
                     const allowUpsert = listId === '__sheets__' && itemId === 'myFamilyList';
 
@@ -268,6 +328,15 @@ export const handler = async (event: APIGatewayProxyEvent): Promise<APIGatewayPr
                     });
                     try {
                         const { Attributes } = await docClient.send(command);
+                        if (wasPreviouslyDone && body.done === false) {
+                            await enqueueItemNotificationBestEffort(event, {
+                                docClient,
+                                tableName: TABLE_NAME,
+                                sheetId: listId,
+                                targetItemId: itemId,
+                                action: 'reactivated',
+                            });
+                        }
                         return {
                             statusCode: 200,
                             headers: { 'Access-Control-Allow-Origin': '*' },

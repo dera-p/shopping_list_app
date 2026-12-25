@@ -139,11 +139,15 @@ const App: React.FC = () => {
   }, []);
 
   const buildHeaders = useCallback(
-    (includeJsonContentType = false): HeadersInit => ({
-      ...(includeJsonContentType ? { 'Content-Type': 'application/json' } : {}),
-      ...(lineUserId ? { 'X-Line-User-Id': lineUserId } : {}),
-    }),
-    [lineUserId]
+    (includeJsonContentType = false, includeAuthToken = false): HeadersInit => {
+      const accessToken = includeAuthToken ? getLiffAccessToken() : null;
+      return {
+        ...(includeJsonContentType ? { 'Content-Type': 'application/json' } : {}),
+        ...(lineUserId ? { 'X-Line-User-Id': lineUserId } : {}),
+        ...(accessToken ? { Authorization: `Bearer ${accessToken}` } : {}),
+      };
+    },
+    [lineUserId, getLiffAccessToken]
   );
 
   // 過去 180 日以内の画像ライブラリと短寿命閲覧 URL を取得（期限切れ 5 分前に自動更新）
@@ -452,7 +456,7 @@ const App: React.FC = () => {
     try {
       const response = await fetch(`${apiUrl}/lists/${encodeURIComponent(targetSheetId)}/items`, {
         method: 'POST',
-        headers: buildHeaders(true),
+        headers: buildHeaders(true, true),
         body: JSON.stringify({
           text,
           ...(imageId ? { imageId } : {}),
@@ -664,7 +668,7 @@ const App: React.FC = () => {
           `${apiUrl}/lists/${encodeURIComponent(targetSheetId)}/items/${encodeURIComponent(itemId)}`,
           {
             method: 'PUT',
-            headers: buildHeaders(true),
+            headers: buildHeaders(true, done === false),
             body: JSON.stringify({ done }),
           }
         );
