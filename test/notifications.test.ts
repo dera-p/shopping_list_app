@@ -305,9 +305,16 @@ describe('flushNotificationQueue（まとめ送信・本人除外・誤タップ
     expect(toB.messages[0].text).not.toContain('ティッシュ');
     expect(toB.messages[0].text).not.toContain('誤登録');
 
-    // キュー削除とロック解放が行われていること
+    // キュー削除と所有者条件付きロック解放が行われていること
     const deleteCalls = docSend.mock.calls.filter((c) => c[0] instanceof DeleteCommand);
     expect(deleteCalls.length).toBeGreaterThanOrEqual(4);
+    const lockDelete = deleteCalls.find(
+      (c) => (c[0] as DeleteCommand).input.Key?.itemId === 'flush_lock'
+    )?.[0] as DeleteCommand | undefined;
+    expect(lockDelete?.input.ConditionExpression).toBe('lockOwner = :owner');
+    expect(lockDelete?.input.ExpressionAttributeValues?.[':owner']).toBe(
+      '11111111-2222-3333-4444-555555555555'
+    );
   });
 
   test('月間上限（180通）に到達した場合は LINE Push API を呼ばず安全停止すること', async () => {
@@ -362,6 +369,14 @@ describe('flushNotificationQueue（まとめ送信・本人除外・誤タップ
     expect(res.sentMessages).toBe(0);
     expect(fetchFn).not.toHaveBeenCalled();
     expect(warnSpy).toHaveBeenCalled();
+
+    // 未達のキュー項目は削除されず保持されること（flush_lock 以外の削除が呼ばれない）
+    const queueDeletes = docSend.mock.calls.filter(
+      (c) =>
+        c[0] instanceof DeleteCommand &&
+        (c[0] as DeleteCommand).input.Key?.listId === NOTIFY_QUEUE_LIST_ID
+    );
+    expect(queueDeletes).toHaveLength(0);
   });
 });
 

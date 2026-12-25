@@ -9,6 +9,7 @@ import {
   UpdateCommand,
 } from '@aws-sdk/lib-dynamodb';
 import type { APIGatewayProxyEvent } from 'aws-lambda';
+import { v4 as uuidv4 } from 'uuid';
 import {
   DEFAULT_SSM_ALLOWED_USERS_PARAM,
   authenticateFamilyRequest,
@@ -33,8 +34,8 @@ export const MAX_BATCH_WAIT_MS = 10 * 60 * 1000;
 export const QUEUE_TTL_SECONDS = 24 * 60 * 60;
 export const MONTHLY_COUNTER_TTL_SECONDS = 45 * 24 * 60 * 60;
 export const MONTHLY_QUOTA_SAFETY_LIMIT = 180;
-export const FLUSH_LOCK_TTL_MS = 30 * 1000;
-export const LINE_API_TIMEOUT_MS = 8000;
+export const FLUSH_LOCK_TTL_MS = 60 * 1000;
+export const LINE_API_TIMEOUT_MS = 5000;
 export const MAX_LINE_TEXT_LENGTH = 5000;
 
 export type NotificationAction = 'added' | 'reactivated';
@@ -266,7 +267,8 @@ export async function enqueueItemNotificationBestEffort(
 async function acquireFlushLock(
   docClient: DynamoDBDocumentClient,
   tableName: string,
-  nowMs: number
+  nowMs: number,
+  lockOwner: string
 ): Promise<boolean> {
   try {
     await docClient.send(
@@ -275,6 +277,7 @@ async function acquireFlushLock(
         Item: {
           listId: NOTIFY_STATE_LIST_ID,
           itemId: 'flush_lock',
+          lockOwner,
           lockUntil: nowMs + FLUSH_LOCK_TTL_MS,
           expiresAt: Math.floor((nowMs + FLUSH_LOCK_TTL_MS) / 1000) + 60,
         },
@@ -295,7 +298,8 @@ async function acquireFlushLock(
 
 async function releaseFlushLockBestEffort(
   docClient: DynamoDBDocumentClient,
-  tableName: string
+  tableName: string,
+  lockOwner: string
 ): Promise<void> {
   try {
     await docClient.send(
@@ -305,10 +309,14 @@ async function releaseFlushLockBestEffort(
           listId: NOTIFY_STATE_LIST_ID,
           itemId: 'flush_lock',
         },
+        ConditionExpression: 'lockOwner = :owner',
+        ExpressionAttributeValues: {
+          ':owner': lockOwner,
+        },
       })
     );
   } catch {
-    // TTL で自動解放されるため無視
+    // 別フラッシュへ所有権が移っている場合や期限切れ時は安全に無視
   }
 }
 
@@ -508,8 +516,9 @@ export async function flushNotificationQueue(
     return { status: 'debouncing', sentMessages: 0, deliveredItems: 0, droppedItems: 0 };
   }
 
-  // 3. 多重実行による二重送信を防ぐため短期ロックを取得
-  const lockAcquired = await acquireFlushLock(deps.docClient, deps.tableName, nowMs);
+  // 3. 多重実行による二重送信を防ぐため所有者トークン付きロックを取得（Lambda 30s < ロック 60s）
+  const lockOwner = uuidv4();
+  const lockAcquired = await acquireFlushLock(deps.docClient, deps.tableName, nowMs, lockOwner);
   if (!lockAcquired) {
     return { status: 'locked', sentMessages: 0, deliveredItems: 0, droppedItems: 0 };
   }
@@ -584,11 +593,17 @@ export async function flushNotificationQueue(
       return { status: 'no_active_items', sentMessages: 0, deliveredItems: 0, droppedItems };
     }
 
-    // 6. 受信者ごとに「操作した本人以外」かつ「未通知」の項目をまとめて 1 通ずつ送信
+    // 6. 受信者ごとに月間上限を事前確保したうえで並列に LINE 送信（タイムアウト超過を防止）
     const monthKey = formatJstMonthKey(nowMs);
     let sentMessages = 0;
     let quotaReached = false;
     let hasFailure = false;
+
+    const dispatchPlan: Array<{
+      recipient: { userId: string; hash: string };
+      items: VerifiedNotificationItem[];
+      messageText: string;
+    }> = [];
 
     for (const recipient of recipients) {
       const itemsForRecipient = activeItems.filter(
@@ -611,12 +626,30 @@ export async function flushNotificationQueue(
         break;
       }
 
-      const messageText = buildBatchNotificationMessage(itemsForRecipient, appUrl);
-      const ok = await sendLinePushMessage(lineToken, recipient.userId, messageText, fetchFn);
+      dispatchPlan.push({
+        recipient,
+        items: itemsForRecipient,
+        messageText: buildBatchNotificationMessage(itemsForRecipient, appUrl),
+      });
+    }
+
+    const dispatchResults = await Promise.all(
+      dispatchPlan.map(async (plan) => {
+        const ok = await sendLinePushMessage(
+          lineToken,
+          plan.recipient.userId,
+          plan.messageText,
+          fetchFn
+        );
+        return { plan, ok };
+      })
+    );
+
+    for (const { plan, ok } of dispatchResults) {
       if (ok) {
         sentMessages += 1;
-        for (const item of itemsForRecipient) {
-          item.notifiedHashes.add(recipient.hash);
+        for (const item of plan.items) {
+          item.notifiedHashes.add(plan.recipient.hash);
         }
       } else {
         hasFailure = true;
@@ -624,21 +657,20 @@ export async function flushNotificationQueue(
       }
     }
 
-    // 7. 必要な全受信者（本人以外）へ届いた項目をキューから削除（未達が残る場合は既送信分のみ記録）
+    // 7. 必要な全受信者（本人以外）へ届いた項目のみキューから削除（上限到達・一部失敗時は未達項目を保持し既送信宛先のみ記録）
     let deliveredItems = 0;
     for (const item of activeItems) {
       const requiredRecipients = recipients.filter((r) => r.hash !== item.actorHash);
       const allDelivered = requiredRecipients.every((r) => item.notifiedHashes.has(r.hash));
 
-      if (allDelivered || quotaReached) {
-        // 上限到達時は古いキューが溜まり続けないよう消費済みとしてクリア
+      if (allDelivered) {
         await deleteQueueRecordIfUnchanged(
           deps.docClient,
           deps.tableName,
           item.queueKey,
           item.queuedAt
         );
-        if (allDelivered && requiredRecipients.length > 0) {
+        if (requiredRecipients.length > 0) {
           deliveredItems += 1;
         }
       } else if (item.notifiedHashes.size > 0) {
@@ -660,6 +692,6 @@ export async function flushNotificationQueue(
     }
     return { status: 'sent', sentMessages, deliveredItems, droppedItems };
   } finally {
-    await releaseFlushLockBestEffort(deps.docClient, deps.tableName);
+    await releaseFlushLockBestEffort(deps.docClient, deps.tableName, lockOwner);
   }
 }

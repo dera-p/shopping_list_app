@@ -188,7 +188,7 @@ export class KaimonoListCdkStack extends cdk.Stack {
         externalModules: [],
       },
       memorySize: 256,
-      timeout: cdk.Duration.seconds(15),
+      timeout: cdk.Duration.seconds(30),
     });
 
     // 9. Lambda関数にDynamoDB・画像S3（images/*限定）・最小限のSSM読み取り権限を付与
